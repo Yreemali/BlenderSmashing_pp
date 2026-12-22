@@ -198,8 +198,9 @@ def _get_compute_shader():
         return None
 
 
-def _build_3d_voxel_atlas(walls, env_mn, env_mx, nx: int, ny: int, nz: int):
-    """Voxelize all structural walls inside the skybox into a flat float list of size nx * (ny * nz)."""
+def _build_3d_voxel_atlas(walls, env_mn, env_mx, nx: int, ny: int, nz: int, open_carves=None):
+    """Voxelize all structural walls inside the volume into a flat float list of size nx * (ny * nz),
+    then carve out all doors & windows (`open_carves`) as 100% empty air (0.0) so rays pass through!"""
     w_x = max(1.0, env_mx[0] - env_mn[0])
     w_y = max(1.0, env_mx[1] - env_mn[1])
     w_z = max(1.0, env_mx[2] - env_mn[2])
@@ -225,6 +226,24 @@ def _build_3d_voxel_atlas(walls, env_mn, env_mx, nx: int, ny: int, nz: int):
                 row_off = z_off + iy * nx
                 for ix in range(ix0, ix1 + 1):
                     grid[row_off + ix] = 1.0
+
+    # Doors and windows MUST be treated as empty space (пустота) for visibility & reflection rays!
+    if open_carves:
+        for cmn, cmx in open_carves:
+            ix0 = max(0, int((cmn[0] - env_mn[0]) * sx))
+            ix1 = min(nx - 1, int((cmx[0] - env_mn[0]) * sx))
+            iy0 = max(0, int((cmn[1] - env_mn[1]) * sy))
+            iy1 = min(ny - 1, int((cmx[1] - env_mn[1]) * sy))
+            iz0 = max(0, int((cmn[2] - env_mn[2]) * sz))
+            iz1 = min(nz - 1, int((cmx[2] - env_mn[2]) * sz))
+            if ix0 > ix1 or iy0 > iy1 or iz0 > iz1:
+                continue
+            for iz in range(iz0, iz1 + 1):
+                z_off = iz * ny * nx
+                for iy in range(iy0, iy1 + 1):
+                    row_off = z_off + iy * nx
+                    for ix in range(ix0, ix1 + 1):
+                        grid[row_off + ix] = 0.0
     return grid
 
 
@@ -321,8 +340,9 @@ def _cpu_fallback_trace(grid, nx, ny, nz, num_rays, max_bounces, max_steps):
 
 
 def run_gpu_skybox_raytrace(walls, env_mn, env_mx, nx: int = 96, ny: int = 96, nz: int = 16,
-                            rays_per_voxel: int = 16, bounces: int = 2, max_steps: int = 36) -> dict:
-    """Run massive multi-bounce 3D ray tracing across ALL points in the skybox on the GPU!
+                            rays_per_voxel: int = 16, bounces: int = 2, max_steps: int = 36,
+                            open_carves=None) -> dict:
+    """Run massive multi-bounce 3D ray tracing across ALL points in the volume on the GPU!
 
     Returns:
       {
@@ -337,7 +357,7 @@ def run_gpu_skybox_raytrace(walls, env_mn, env_mx, nx: int = 96, ny: int = 96, n
       }
     """
     t0 = time.perf_counter()
-    grid = _build_3d_voxel_atlas(walls, env_mn, env_mx, nx, ny, nz)
+    grid = _build_3d_voxel_atlas(walls, env_mn, env_mx, nx, ny, nz, open_carves=open_carves)
     atlas_h = ny * nz
 
     shader = _get_compute_shader()
@@ -409,18 +429,17 @@ def run_gpu_skybox_raytrace(walls, env_mn, env_mx, nx: int = 96, ny: int = 96, n
         z_world = round((env_mn[2] + (iz + 0.5) / nz * wz) / 16.0) * 16.0
         z_level_scores.append((z_world, jump * (0.5 + avg_v[iz]), avg_v[iz]))
 
-    # Generate representative multi-bounce 3D ray paths for visual 3D preview (strictly capped for 60 FPS)
+    # Generate representative multi-bounce 3D ray paths across ALL Z slices (strictly capped for 60 FPS)
     sample_paths = []
-    step_xy = max(4, nx // 12)
-    for iz in range(0, min(nz, 8), 2):
+    step_xy = max(3, nx // 16)
+    for iz in range(0, nz):
         z_off = iz * ny * nx
-        zc = env_mn[2] + (iz + 0.5) / nz * wz
         for iy in range(step_xy // 2, ny, step_xy):
             for ix in range(step_xy // 2, nx, step_xy):
                 v = voxels[z_off + iy * nx + ix]
-                if v is None or v[3] < 0.0 or v[1] < 0.08:
+                if v is None or v[3] < 0.0 or (v[0] < 0.04 and v[1] < 0.04):
                     continue
-                if len(sample_paths) >= 480:
+                if len(sample_paths) >= 1600:
                     break
                 # Trace 1 multi-bounce path from this voxel to visualize reflections!
                 ang = ((ix * 37 + iy * 17 + iz * 53) % 360) * (math.pi / 180.0)

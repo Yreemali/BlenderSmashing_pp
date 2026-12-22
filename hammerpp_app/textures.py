@@ -598,9 +598,9 @@ def _classify_simple_tool_material(key: str):
     if "CLIP" in key:
         return ("TEX_TOOL_CLIP", (0.86, 0.14, 0.18, 0.45), True, "CLIP")
     if "HINT" in key:
-        return ("TEX_TOOL_HINT", (0.18, 0.72, 0.30, 0.40), True, "HINT")
+        return ("TEX_TOOL_HINT", (0.16, 0.78, 0.30, 0.42), True, "HINT")
     if "SKIP" in key:
-        return ("TEX_TOOL_SKIP", (0.52, 0.72, 0.18, 0.40), True, "SKIP")
+        return ("TEX_TOOL_SKIP", (0.72, 0.24, 0.66, 0.24), True, "SKIP")
     if "INVISIBLE" in key:
         return ("TEX_TOOL_INVIS", (0.82, 0.20, 0.22, 0.42), True, "INVIS")
     if "AREAPORTAL" in key:
