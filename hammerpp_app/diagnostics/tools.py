@@ -304,7 +304,7 @@ def _launch_bsp_in_gmod(bsp_path: str, map_name: str, windowed: bool = True,
         cmd = [steam_exe, "-applaunch", "4000", *args]
     else:
         steam_exe = shutil.which("steam") or "/usr/bin/steam"
-        cmd = [steam_exe, f"steam://run/4000//{' '.join(args)}"]
+        cmd = [steam_exe, "-applaunch", "4000", *args]
 
     subprocess.Popen(cmd, start_new_session=True)
     return True, f"Copied {dst_bsp} & launched Garry's Mod: {' '.join(cmd)}"
@@ -327,12 +327,13 @@ class HAMMERPP_OT_run_map(bpy.types.Operator):
     preset: bpy.props.EnumProperty(
         name="Compile Preset",
         items=[
-            ("DEFAULT", "Default (Normal)", "Standard VBSP + VVIS + VRAD"),
-            ("FAST", "Fast (Quick Test)", "Fast VVIS (-fast) + Fast VRAD (-both -fast)"),
+            ("DEFAULT", "Default (Full LDR + Prop Lighting)", "Normal VBSP + VVIS + VRAD (-ldr -staticproplighting -textureshadows)"),
+            ("FAST", "Fast (Quick Test)", "Fast VVIS (-fast) + Fast VRAD (-ldr -fast)"),
+            ("FINAL_LDR", "Final LDR (Production)", "Full compile with -ldr -final -staticproplighting -textureshadows"),
             ("FINAL_HDR", "Final HDR (Expert)", "Full compile with -both -final -staticproplighting -textureshadows"),
             ("ONLY_ENTS", "Entities Only", "Re-embed updated entities without rebuilding BSP/VIS/RAD"),
         ],
-        default="FAST",
+        default="DEFAULT",
     )
     run_vbsp: bpy.props.BoolProperty(name="Run VBSP", default=True)
     smart_hint: bpy.props.BoolProperty(
@@ -442,10 +443,14 @@ class HAMMERPP_OT_run_map(bpy.types.Operator):
                     vis_flags = ["-fast"] if self.preset == "FAST" else []
                     steps.append(("vvis", _gmod_cmd("vvis", [*vis_flags, *extra], bsp_target)))
                 if self.run_vrad:
-                    rad_flags = (
-                        ["-ldr", "-fast"] if self.preset == "FAST"
-                        else (["-both", "-final", "-staticproplighting", "-textureshadows"] if self.preset == "FINAL_HDR" else ["-ldr"])
-                    )
+                    if self.preset == "FAST":
+                        rad_flags = ["-ldr", "-fast"]
+                    elif self.preset == "FINAL_LDR":
+                        rad_flags = ["-ldr", "-final", "-staticproplighting", "-textureshadows"]
+                    elif self.preset == "FINAL_HDR":
+                        rad_flags = ["-both", "-final", "-staticproplighting", "-textureshadows"]
+                    else:
+                        rad_flags = ["-ldr", "-staticproplighting", "-textureshadows"]
                     steps.append(("vrad", _gmod_cmd("vrad", [*rad_flags, *extra], bsp_target)))
         else:
             if self.preset == "ONLY_ENTS":
