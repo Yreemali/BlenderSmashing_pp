@@ -119,6 +119,148 @@ def _find_gmod_maps_dir() -> str:
     return ""
 
 
+def _find_gmod_root() -> str:
+    """Locate Garry's Mod root directory across Linux & Windows Steam libraries."""
+    maps_dir = _find_gmod_maps_dir()
+    if maps_dir:
+        return os.path.abspath(os.path.join(maps_dir, "..", ".."))
+    return ""
+
+
+def _find_gmod_official_compilers():
+    """Return dict(vbsp, vvis, vrad, game_dir, wine, wineprefix) if GMod 64-bit compilers are installed."""
+    gmod_root = _find_gmod_root()
+    if not gmod_root:
+        return None
+    bin_candidates = [
+        os.path.join(gmod_root, "bin", "win64"),
+        os.path.join(gmod_root, "bin"),
+    ]
+    found_bin = ""
+    for bdir in bin_candidates:
+        if all(os.path.isfile(os.path.join(bdir, exe)) for exe in ("vbsp.exe", "vvis.exe", "vrad.exe")):
+            found_bin = bdir
+            break
+    if not found_bin:
+        return None
+
+    info = {
+        "vbsp": os.path.join(found_bin, "vbsp.exe"),
+        "vvis": os.path.join(found_bin, "vvis.exe"),
+        "vrad": os.path.join(found_bin, "vrad.exe"),
+        "game_dir": os.path.join(gmod_root, "garrysmod"),
+        "wine": None,
+        "wineprefix": None,
+    }
+    if os.name != "nt":
+        # Find Proton's wine64 / wine binary and GMod compatdata prefix
+        steam_common = os.path.abspath(os.path.join(gmod_root, ".."))
+        proton_dirs = []
+        if os.path.isdir(steam_common):
+            for entry in sorted(os.listdir(steam_common), reverse=True):
+                if entry.startswith("Proton"):
+                    proton_dirs.append(os.path.join(steam_common, entry))
+        for pdir in proton_dirs:
+            for wrel in ("files/bin/wine64", "files/bin/wine", "dist/bin/wine64", "dist/bin/wine"):
+                wbin = os.path.join(pdir, wrel)
+                if os.path.isfile(wbin) and os.access(wbin, os.X_OK):
+                    info["wine"] = wbin
+                    break
+            if info["wine"]:
+                break
+        if not info["wine"]:
+            import shutil
+            info["wine"] = shutil.which("wine64") or shutil.which("wine")
+        if not info["wine"]:
+            return None
+        steamapps = os.path.abspath(os.path.join(gmod_root, "..", ".."))
+        pfx = os.path.join(steamapps, "compatdata", "4000", "pfx")
+        if os.path.isdir(pfx):
+            info["wineprefix"] = pfx
+    return info
+
+
+def _merge_pakfile_bytes(target_bsp: str, donor_pak: bytes) -> str:
+    """Merge uncompressed ZIP_STORED LUMP_PAKFILE bytes into target_bsp while preserving newly compiled cubemaps."""
+    if not donor_pak or not os.path.isfile(target_bsp):
+        return ""
+    import io
+    import struct
+    import zipfile
+
+    with open(target_bsp, "rb") as f:
+        tb = bytearray(f.read())
+    if len(tb) < 1036 or tb[:4] != b"VBSP":
+        return ""
+    lumps = []
+    for i in range(64):
+        ofs, length, ver, fcc = struct.unpack_from("<iii4s", tb, 8 + i * 16)
+        data = bytes(tb[ofs:ofs + length]) if length > 0 else b""
+        lumps.append([data, ver, fcc])
+
+    target_pak = lumps[40][0]
+    buf = io.BytesIO()
+    seen = set()
+    with zipfile.ZipFile(buf, "w", compression=zipfile.ZIP_STORED) as zout:
+        if target_pak:
+            try:
+                with zipfile.ZipFile(io.BytesIO(target_pak), "r") as zt:
+                    for info in zt.infolist():
+                        seen.add(info.filename.lower())
+                        zout.writestr(info.filename, zt.read(info.filename))
+            except Exception:
+                pass
+        with zipfile.ZipFile(io.BytesIO(donor_pak), "r") as zd:
+            for info in zd.infolist():
+                if info.filename.lower() not in seen:
+                    seen.add(info.filename.lower())
+                    zout.writestr(info.filename, zd.read(info.filename))
+    lumps[40][0] = buf.getvalue()
+
+    ident, version = struct.unpack_from("<4si", tb, 0)
+    map_rev = struct.unpack_from("<i", tb, 8 + 64 * 16)[0]
+    header = bytearray(8 + 64 * 16 + 4)
+    struct.pack_into("<4si", header, 0, ident, version)
+    struct.pack_into("<i", header, 8 + 64 * 16, map_rev)
+    body = bytearray()
+    cur_ofs = len(header)
+    for i in range(64):
+        data, ver, fcc = lumps[i]
+        if data:
+            pad = (4 - (cur_ofs % 4)) % 4
+            if pad:
+                body.extend(b"\x00" * pad)
+                cur_ofs += pad
+            struct.pack_into("<iii4s", header, 8 + i * 16, cur_ofs, len(data), ver, fcc)
+            body.extend(data)
+            cur_ofs += len(data)
+        else:
+            struct.pack_into("<iii4s", header, 8 + i * 16, 0, 0, ver, fcc)
+    with open(target_bsp, "wb") as f:
+        f.write(header)
+        f.write(body)
+    return f"Preserved {len(seen)} packed asset(s) ({len(lumps[40][0]) / 1048576.0:.1f} MB) in LUMP_PAKFILE"
+
+
+def _extract_pakfile_bytes(bsp_path: str) -> bytes:
+    """Read raw LUMP_PAKFILE (lump 40) from an existing .bsp if present and > 1 KB."""
+    if not bsp_path or not os.path.isfile(bsp_path):
+        return b""
+    import struct
+    try:
+        with open(bsp_path, "rb") as f:
+            hdr = f.read(1036)
+            if len(hdr) < 1036 or hdr[:4] != b"VBSP":
+                return b""
+            ofs, length, _, _ = struct.unpack_from("<iii4s", hdr, 8 + 40 * 16)
+            if length <= 1024 or ofs <= 0:
+                return b""
+            f.seek(ofs)
+            return f.read(length)
+    except Exception:
+        return b""
+
+
 def _launch_bsp_in_gmod(bsp_path: str, map_name: str, windowed: bool = True,
                         vis_debug: bool = False, extra_args: str = "-dev -console -novid"):
     """Copy compiled .bsp (and .prt if present) to Garry's Mod maps/ and launch directly into the map."""
@@ -148,7 +290,7 @@ def _launch_bsp_in_gmod(bsp_path: str, map_name: str, windowed: bool = True,
         cmd = [steam_exe, "-applaunch", "4000", *args]
     else:
         steam_exe = shutil.which("steam") or "/usr/bin/steam"
-        cmd = [steam_exe, "-applaunch", "4000", *args]
+        cmd = [steam_exe, f"steam://run/4000//{' '.join(args)}"]
 
     subprocess.Popen(cmd, start_new_session=True)
     return True, f"Copied {dst_bsp} & launched Garry's Mod: {' '.join(cmd)}"
@@ -159,15 +301,24 @@ class HAMMERPP_OT_run_map(bpy.types.Operator):
     bl_label = "Run Map (F9)"
     bl_description = "Compile map with vbsp, vvis, vrad and optionally launch directly in Garry's Mod (F9)"
 
+    compiler_backend: bpy.props.EnumProperty(
+        name="Compiler Backend",
+        items=[
+            ("AUTO", "Auto (GMod Official 64-bit if installed)", "Uses official Garry's Mod 64-bit vbsp/vvis/vrad (full shadows, 3D skybox, static props, physics) when installed; falls back to native C++20 compilers"),
+            ("GMOD_OFFICIAL", "Garry's Mod Official 64-bit (Proton/Wine)", "Full Source Engine vbsp.exe + vvis.exe + vrad.exe (authentic lighting, shadows, 3D skybox, prop_static)"),
+            ("NATIVE_SOURCE_CORE", "Native Linux Built-in (source_core)", "Fast built-in clean-room C++20 vbsp/vvis/vrad"),
+        ],
+        default="AUTO",
+    )
     preset: bpy.props.EnumProperty(
         name="Compile Preset",
         items=[
             ("DEFAULT", "Default (Normal)", "Standard VBSP + VVIS + VRAD"),
-            ("FAST", "Fast (Quick Test)", "Fast VVIS (-fast) + Fast VRAD (-fast)"),
+            ("FAST", "Fast (Quick Test)", "Fast VVIS (-fast) + Fast VRAD (-both -fast)"),
             ("FINAL_HDR", "Final HDR (Expert)", "Full compile with -both -final -staticproplighting -textureshadows"),
             ("ONLY_ENTS", "Entities Only", "Re-embed updated entities without rebuilding BSP/VIS/RAD"),
         ],
-        default="DEFAULT",
+        default="FAST",
     )
     run_vbsp: bpy.props.BoolProperty(name="Run VBSP", default=True)
     smart_hint: bpy.props.BoolProperty(
@@ -203,6 +354,7 @@ class HAMMERPP_OT_run_map(bpy.types.Operator):
 
     def draw(self, context):
         layout = self.layout
+        layout.prop(self, "compiler_backend")
         layout.prop(self, "preset")
         col = layout.column(align=True)
         col.prop(self, "run_vbsp")
@@ -235,24 +387,68 @@ class HAMMERPP_OT_run_map(bpy.types.Operator):
             # Always export current scene edits (including newly placed hints/brushes) before compiling!
             vmf_bridge.export_scene_to_vmf(context, vmf_path)
 
+        # Capture any pre-existing LUMP_PAKFILE from sibling .bsp before compiling overwrites it
+        existing_bsp = os.path.splitext(vmf_path)[0] + ".bsp"
+        donor_pak_bytes = _extract_pakfile_bytes(existing_bsp) if self.auto_pack else b""
+
+        gmod_comp = None
+        if self.compiler_backend == "GMOD_OFFICIAL":
+            gmod_comp = _find_gmod_official_compilers()
+        elif self.compiler_backend == "AUTO" and not bpy.app.background:
+            gmod_comp = _find_gmod_official_compilers()
+
         exe_ext = ".exe" if os.name == "nt" else ""
         extra = [a for a in self.extra_args.split() if a]
         steps = []
-        if self.preset == "ONLY_ENTS":
-            steps.append(("vbsp", [os.path.join(_COMPILER_DIR, f"vbsp{exe_ext}"), "-onlyents", *extra, vmf_path]))
+        proc_env = None
+
+        if gmod_comp is not None:
+            proc_env = os.environ.copy()
+            if gmod_comp["wineprefix"]:
+                proc_env["WINEPREFIX"] = gmod_comp["wineprefix"]
+            proc_env["WINEDEBUG"] = "-all"
+
+            def _win_path(p: str) -> str:
+                if os.name == "nt":
+                    return p
+                ap = os.path.abspath(p)
+                return f"Z:{ap}" if ap.startswith("/") else ap
+
+            def _gmod_cmd(tool_key: str, flags: list, target_path: str) -> list:
+                base = [gmod_comp["wine"], gmod_comp[tool_key]] if gmod_comp["wine"] else [gmod_comp[tool_key]]
+                return [*base, *flags, "-game", _win_path(gmod_comp["game_dir"]), _win_path(target_path)]
+
+            bsp_target = os.path.splitext(vmf_path)[0] + ".bsp"
+            if self.preset == "ONLY_ENTS":
+                steps.append(("vbsp", _gmod_cmd("vbsp", ["-onlyents", *extra], vmf_path)))
+            else:
+                if self.run_vbsp:
+                    steps.append(("vbsp", _gmod_cmd("vbsp", [*extra], vmf_path)))
+                if self.run_vvis:
+                    vis_flags = ["-fast"] if self.preset == "FAST" else []
+                    steps.append(("vvis", _gmod_cmd("vvis", [*vis_flags, *extra], bsp_target)))
+                if self.run_vrad:
+                    rad_flags = (
+                        ["-both", "-fast"] if self.preset == "FAST"
+                        else (["-both", "-final", "-staticproplighting", "-textureshadows"] if self.preset == "FINAL_HDR" else ["-both"])
+                    )
+                    steps.append(("vrad", _gmod_cmd("vrad", [*rad_flags, *extra], bsp_target)))
         else:
-            if self.run_vbsp:
-                bsp_flags = ["-smarthint"] if self.smart_hint else []
-                steps.append(("vbsp", [os.path.join(_COMPILER_DIR, f"vbsp{exe_ext}"), *bsp_flags, *extra, vmf_path]))
-            if self.run_vvis:
-                vis_flags = ["-fast"] if self.preset == "FAST" else []
-                steps.append(("vvis", [os.path.join(_COMPILER_DIR, f"vvis{exe_ext}"), *vis_flags, *extra, vmf_path]))
-            if self.run_vrad:
-                rad_flags = (
-                    ["-fast"] if self.preset == "FAST"
-                    else (["-both", "-final", "-staticproplighting", "-textureshadows"] if self.preset == "FINAL_HDR" else [])
-                )
-                steps.append(("vrad", [os.path.join(_COMPILER_DIR, f"vrad{exe_ext}"), *rad_flags, *extra, vmf_path]))
+            if self.preset == "ONLY_ENTS":
+                steps.append(("vbsp", [os.path.join(_COMPILER_DIR, f"vbsp{exe_ext}"), "-onlyents", *extra, vmf_path]))
+            else:
+                if self.run_vbsp:
+                    bsp_flags = ["-smarthint"] if self.smart_hint else []
+                    steps.append(("vbsp", [os.path.join(_COMPILER_DIR, f"vbsp{exe_ext}"), *bsp_flags, *extra, vmf_path]))
+                if self.run_vvis:
+                    vis_flags = ["-fast"] if self.preset == "FAST" else []
+                    steps.append(("vvis", [os.path.join(_COMPILER_DIR, f"vvis{exe_ext}"), *vis_flags, *extra, vmf_path]))
+                if self.run_vrad:
+                    rad_flags = (
+                        ["-fast"] if self.preset == "FAST"
+                        else (["-both", "-final", "-staticproplighting", "-textureshadows"] if self.preset == "FINAL_HDR" else [])
+                    )
+                    steps.append(("vrad", [os.path.join(_COMPILER_DIR, f"vrad{exe_ext}"), *rad_flags, *extra, vmf_path]))
 
         if bpy.app.background:
             logs = []
@@ -311,6 +507,13 @@ class HAMMERPP_OT_run_map(bpy.types.Operator):
                         bsp_path = os.path.splitext(vmf_path)[0] + ".bsp"
                         map_name = os.path.splitext(os.path.basename(vmf_path))[0]
                         if do_autopack and os.path.isfile(bsp_path):
+                            if donor_pak_bytes:
+                                try:
+                                    merge_msg = _merge_pakfile_bytes(bsp_path, donor_pak_bytes)
+                                    if merge_msg:
+                                        state_box["logs"].append(f"=== PAKFILE PRESERVATION ===\n{merge_msg}")
+                                except Exception as exc:
+                                    state_box["logs"].append(f"Pakfile merge failed: {exc}")
                             try:
                                 from ..tools import bsp_autopacker
                                 pack_msg = bsp_autopacker.auto_pack_bsp(vmf_path, bsp_path)
@@ -349,7 +552,7 @@ class HAMMERPP_OT_run_map(bpy.types.Operator):
                 name, cmd = steps[state_box["idx"]]
                 scene_st.compile_status = f"Compiling: {name.upper()}..."
                 _redraw_all()
-                state_box["proc"] = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+                state_box["proc"] = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=proc_env)
                 return 0.1
 
             proc = state_box["proc"]
