@@ -303,6 +303,8 @@ int main(int argc, char **argv) {
   std::unordered_map<std::string, int32_t> mat_to_texdata;
   std::vector<BspBrush> bsp_brushes;
   std::vector<BspBrushSide> bsp_brushsides;
+  std::vector<BBox> bsp_brush_boxes;
+  std::vector<BBox> face_boxes;
   std::vector<uint16_t> leaffaces;
   std::vector<uint16_t> leafbrushes;
   std::vector<BspVertex> vertnormals;
@@ -469,6 +471,7 @@ int main(int argc, char **argv) {
       leafbrushes.push_back(static_cast<uint16_t>(bsp_brushes.size()));
     }
     bsp_brushes.push_back(bb);
+    bsp_brush_boxes.push_back(solid.bounds());
 
     for (const auto &s : solid.sides) {
       uint16_t pnum = get_or_add_plane(s.plane);
@@ -493,20 +496,38 @@ int main(int argc, char **argv) {
         bf.texinfo = ti_idx;
         bf.surfaceFogVolumeID = -1;
         bf.area = static_cast<float>(s.winding.area());
-        bf.lightmapTextureMinsInLuxels[0] = 0;
-        bf.lightmapTextureMinsInLuxels[1] = 0;
-        bf.lightmapTextureSizeInLuxels[0] = 1;
-        bf.lightmapTextureSizeInLuxels[1] = 1;
         bf.origFace = static_cast<int32_t>(faces.size());
         bf.smoothingGroups = static_cast<uint32_t>(s.uv.smoothing_groups);
 
+        // Compute real lightmap extents in luxels (16 HU/luxel) so faces distribute across
+        // multiple Source lightmap pages and never overflow DX9's 32768 index buffer limit!
+        const BspTexInfo &ti_ref = texinfos[static_cast<size_t>(ti_idx)];
+        double min_lu = 1e18, max_lu = -1e18, min_lv = 1e18, max_lv = -1e18;
         uint16_t vn_idx = get_or_add_vertnormal(s.plane.normal);
         std::vector<uint16_t> face_verts;
         face_verts.reserve(s.winding.size());
+        BBox fbox;
         for (const auto &pt : s.winding.pts) {
           face_verts.push_back(get_or_add_vertex(pt.x, pt.y, pt.z));
           vertnormalindices.push_back(vn_idx);
+          fbox.expand(pt);
+          double lu = pt.x * ti_ref.lightmapVecs[0][0] + pt.y * ti_ref.lightmapVecs[0][1] +
+                      pt.z * ti_ref.lightmapVecs[0][2] + ti_ref.lightmapVecs[0][3];
+          double lv = pt.x * ti_ref.lightmapVecs[1][0] + pt.y * ti_ref.lightmapVecs[1][1] +
+                      pt.z * ti_ref.lightmapVecs[1][2] + ti_ref.lightmapVecs[1][3];
+          min_lu = std::min(min_lu, lu);
+          max_lu = std::max(max_lu, lu);
+          min_lv = std::min(min_lv, lv);
+          max_lv = std::max(max_lv, lv);
         }
+        int32_t lmin_u = static_cast<int32_t>(std::floor(min_lu));
+        int32_t lmin_v = static_cast<int32_t>(std::floor(min_lv));
+        int32_t lsz_u = std::clamp(static_cast<int32_t>(std::ceil(max_lu)) - lmin_u, 6, 32);
+        int32_t lsz_v = std::clamp(static_cast<int32_t>(std::ceil(max_lv)) - lmin_v, 6, 32);
+        bf.lightmapTextureMinsInLuxels[0] = lmin_u;
+        bf.lightmapTextureMinsInLuxels[1] = lmin_v;
+        bf.lightmapTextureSizeInLuxels[0] = lsz_u;
+        bf.lightmapTextureSizeInLuxels[1] = lsz_v;
         for (size_t k = 0; k < face_verts.size(); ++k) {
           BspEdge e{};
           e.v[0] = face_verts[k];
@@ -517,6 +538,7 @@ int main(int argc, char **argv) {
         }
         leaffaces.push_back(static_cast<uint16_t>(faces.size()));
         faces.push_back(bf);
+        face_boxes.push_back(fbox);
       }
     }
   };
@@ -661,6 +683,16 @@ int main(int argc, char **argv) {
     solid_leaf.cluster = -1;
     leafs.push_back(solid_leaf);
 
+    // Rebuild leaffaces & leafbrushes spatially per leaf (never duplicate all faces into every leaf!)
+    leaffaces.clear();
+    leafbrushes.clear();
+    auto boxes_overlap = [](const BBox &a, const BBox &b) -> bool {
+      constexpr double pad = 1.0;
+      return a.mins.x <= b.maxs.x + pad && a.maxs.x >= b.mins.x - pad &&
+             a.mins.y <= b.maxs.y + pad && a.maxs.y >= b.mins.y - pad &&
+             a.mins.z <= b.maxs.z + pad && a.maxs.z >= b.mins.z - pad;
+    };
+
     // Partition world_bounds along smart hint planes into balanced BSP nodes + visleaf clusters + PRT1 portals!
     struct LeafCell {
       BBox box;
@@ -691,10 +723,23 @@ int main(int argc, char **argv) {
         lf.maxs[0] = static_cast<int16_t>(std::clamp(box.maxs.x, -32767.0, 32767.0));
         lf.maxs[1] = static_cast<int16_t>(std::clamp(box.maxs.y, -32767.0, 32767.0));
         lf.maxs[2] = static_cast<int16_t>(std::clamp(box.maxs.z, -32767.0, 32767.0));
-        lf.firstleafface = 0;
-        lf.numleaffaces = static_cast<uint16_t>(leaffaces.size());
-        lf.firstleafbrush = 0;
-        lf.numleafbrushes = static_cast<uint16_t>(leafbrushes.size());
+        size_t flf = leaffaces.size();
+        for (size_t fi = 0; fi < face_boxes.size() && leaffaces.size() < 65530; ++fi) {
+          if (face_boxes[fi].valid() && boxes_overlap(face_boxes[fi], box)) {
+            leaffaces.push_back(static_cast<uint16_t>(fi));
+          }
+        }
+        lf.firstleafface = static_cast<uint16_t>(flf);
+        lf.numleaffaces = static_cast<uint16_t>(leaffaces.size() - flf);
+
+        size_t flb = leafbrushes.size();
+        for (size_t bi = 0; bi < bsp_brush_boxes.size() && leafbrushes.size() < 65530; ++bi) {
+          if (bsp_brush_boxes[bi].valid() && boxes_overlap(bsp_brush_boxes[bi], box)) {
+            leafbrushes.push_back(static_cast<uint16_t>(bi));
+          }
+        }
+        lf.firstleafbrush = static_cast<uint16_t>(flb);
+        lf.numleafbrushes = static_cast<uint16_t>(leafbrushes.size() - flb);
         int32_t leaf_idx = static_cast<int32_t>(leafs.size());
         leafs.push_back(lf);
         return -(leaf_idx + 1);
