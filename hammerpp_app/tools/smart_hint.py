@@ -1437,44 +1437,34 @@ def generate_smart_auto_hints(context, probe_spacing: float = 224.0, use_gpu_rt:
 
 
 class HAMMERPP_OT_smart_auto_hint(bpy.types.Operator):
-    """Volumetric GPU Reflection-Map + Validated Source Engine HINT/SKIP Optimizer."""
+    """Read-only 3D preview of how VBSP/VVIS splits visleaves and portals during compilation."""
     bl_idname = "hammerpp.smart_auto_hint"
-    bl_label = "Smart Auto-Hint Optimizer (Volumetric Reflection Maps)"
-    bl_description = "Place 3D volumetric probes + GPU reflection maps across ALL enclosed boxes/skyboxes (doors & windows = empty air) and generate validated HINT/SKIP 3D brushes"
-    bl_options = {"UNDO"}
+    bl_label = "Preview Compiler Visleaf / Hint Splits"
+    bl_description = "Preview in 3D how the Source compiler splits visleaves & portals during compilation (read-only overlay; never modifies map geometry)"
 
-    preview_only: bpy.props.BoolProperty(
-        name="Dry-Run Preview Only (Don't Create Brushes)",
-        default=False,
-        description="Off = immediately create real HINT/SKIP 3D brushes on the map. On = preview planes only",
-    )
     probe_spacing: bpy.props.FloatProperty(
         name="3D Probe Density / Spacing (HU)",
         default=224.0, min=112.0, max=512.0,
-        description="3D spacing of volumetric probes across every room, floor, basement, street, and enclosed box",
+        description="3D spacing of visibility probes across every room, floor, street, and enclosed box",
     )
-    use_gpu_rt: bpy.props.BoolProperty(name="GPU Multi-Bounce Reflection Maps (OpenGL Compute)", default=True)
+    use_gpu_rt: bpy.props.BoolProperty(name="GPU Visibility Analysis (OpenGL Compute)", default=True)
     gpu_rays: bpy.props.IntProperty(name="GPU Rays per Voxel", default=20, min=8, max=64)
     gpu_bounces: bpy.props.IntProperty(name="Reflection Bounces", default=2, min=1, max=4)
-    do_skycut: bpy.props.BoolProperty(name="Roofline Sky-Cut Slabs (Over-Roof Leaks)", default=True)
-    do_portals: bpy.props.BoolProperty(name="Doorway & Window Portal Brushes (Doors/Windows = Air)", default=True)
-    do_rooms: bpy.props.BoolProperty(name="Interior Room, Basement & Box Visibility Splits", default=True)
-    do_streets: bpy.props.BoolProperty(name="Wall-to-Wall Tall-Building Street Portals", default=True)
-    do_corners: bpy.props.BoolProperty(name="45° Tall-Building Corner Prisms", default=True)
-    show_probes: bpy.props.BoolProperty(name="Show 3D Probes Everywhere in Map", default=True)
-    show_rays: bpy.props.BoolProperty(name="Show 3D Reflection Map Rays", default=True)
-    clear_previous: bpy.props.BoolProperty(name="Replace Previous Auto-Hints", default=True)
+    do_skycut: bpy.props.BoolProperty(name="Roofline Sky-Cut Splits", default=True)
+    do_portals: bpy.props.BoolProperty(name="Doorway & Window Portal Splits", default=True)
+    do_rooms: bpy.props.BoolProperty(name="Interior Room & Box Splits", default=True)
+    do_streets: bpy.props.BoolProperty(name="Street Portal Splits", default=True)
+    do_corners: bpy.props.BoolProperty(name="45° Corner Splits", default=True)
+    show_probes: bpy.props.BoolProperty(name="Show 3D Visibility Probes", default=True)
+    show_rays: bpy.props.BoolProperty(name="Show 3D Visibility Rays", default=True)
 
     def invoke(self, context, event):
-        return context.window_manager.invoke_props_dialog(self, width=490)
+        return context.window_manager.invoke_props_dialog(self, width=480)
 
     def draw(self, context):
         layout = self.layout
-        layout.label(text="Volumetric 3D Reflection Maps + Validated HINT/SKIP:", icon="MOD_SOLIDIFY")
-        box_m = layout.box()
-        box_m.prop(self, "preview_only")
+        layout.label(text="Read-Only Compiler Visleaf / Hint Preview (No Brush Edits):", icon="HIDE_OFF")
         box_g = layout.box()
-        box_g.label(text="3D Probe Grid & GPU Reflection Maps (Doors/Windows = Empty Air):", icon="LIGHT_SUN")
         box_g.prop(self, "probe_spacing")
         box_g.prop(self, "use_gpu_rt")
         if self.use_gpu_rt:
@@ -1491,12 +1481,9 @@ class HAMMERPP_OT_smart_auto_hint(bpy.types.Operator):
         col.prop(self, "do_rooms")
         col.prop(self, "do_streets")
         col.prop(self, "do_corners")
-        if not self.preview_only:
-            layout.separator()
-            layout.prop(self, "clear_previous")
 
     def execute(self, context):
-        res = generate_smart_auto_hints(
+        res = preview_smart_auto_hints(
             context,
             probe_spacing=self.probe_spacing,
             use_gpu_rt=self.use_gpu_rt,
@@ -1509,44 +1496,24 @@ class HAMMERPP_OT_smart_auto_hint(bpy.types.Operator):
             do_corners=self.do_corners,
             show_probes=self.show_probes,
             show_rays=self.show_rays,
-            clear_previous=self.clear_previous,
-            preview_only=self.preview_only,
         )
         if res["total"] == 0:
-            self.report({"WARNING"}, "No valid HINT/SKIP locations found.")
+            self.report({"WARNING"}, "No compiler visleaf/hint splits to preview.")
             return {"CANCELLED"}
-        act = "Previewing" if self.preview_only else "Created"
         self.report(
             {"INFO"},
-            f"{act} {res['total']} validated HINT/SKIP brushes across {res['regions']} region(s) "
-            f"[{res['probes']} 3D probes, {res['apertures_carved']} doors/windows as air | "
-            f"Sky={res['skycut']}, Portals={res['portal']}, Rooms/Boxes={res['room']}, "
+            f"Previewing {res['total']} compiler visleaf/hint split(s) across {res['regions']} region(s) "
+            f"[{res['probes']} probes | Sky={res['skycut']}, Portals={res['portal']}, Rooms={res['room']}, "
             f"Streets={res['street']}, 45°Corners={res['corner45']}].",
         )
         return {"FINISHED"}
 
 
-class HAMMERPP_OT_apply_hint_preview(bpy.types.Operator):
-    """Create real HINT/SKIP brushes from the current 3D Dry-Run Preview."""
-    bl_idname = "hammerpp.apply_hint_preview"
-    bl_label = "Apply Hint Preview (Create Brushes)"
-    bl_description = "Convert previewed HINT planes into validated convex 3D HINT/SKIP brushes"
-    bl_options = {"UNDO"}
-
-    def execute(self, context):
-        if not _LAST_HINT_PLAN or not _LAST_HINT_PLAN.get("specs"):
-            self.report({"WARNING"}, "No active Dry-Run Preview. Run 'Smart Auto-Hint Optimizer' first.")
-            return {"CANCELLED"}
-        res = apply_hint_plan(context, plan=_LAST_HINT_PLAN, show_probes=bool(_PROBE_POINTS), show_rays=bool(_REFLECTION_RAYS))
-        self.report({"INFO"}, f"Created {res['total']} validated HINT/SKIP 3D brushes.")
-        return {"FINISHED"}
-
-
 class HAMMERPP_OT_clear_auto_hints(bpy.types.Operator):
-    """Remove all generated Smart Auto-Hint brushes, 3D Probes & Reflection Maps."""
+    """Clear compiler visleaf/hint 3D preview overlay (and any leftover auto-hint brushes)."""
     bl_idname = "hammerpp.clear_auto_hints"
-    bl_label = "Clear Auto-Hints & Probes"
-    bl_description = "Delete all generated Smart Auto-Hint (HINT/SKIP) brushes and clear 3D probes & reflection rays"
+    bl_label = "Clear Visleaf / Hint Preview"
+    bl_description = "Clear the 3D compiler visleaf/hint preview overlay and 3D visibility probes"
     bl_options = {"UNDO"}
 
     def execute(self, context):
@@ -1569,13 +1536,12 @@ class HAMMERPP_OT_clear_auto_hints(bpy.types.Operator):
             for a in context.screen.areas:
                 if a.type == "VIEW_3D":
                     a.tag_redraw()
-        self.report({"INFO"}, f"Removed {n} Auto-Hint brush(es) and cleared 3D probes.")
+        self.report({"INFO"}, f"Cleared visleaf/hint 3D preview (removed {n} leftover auto-hint brush(es)).")
         return {"FINISHED"}
 
 
 CLASSES = (
     HAMMERPP_OT_smart_auto_hint,
-    HAMMERPP_OT_apply_hint_preview,
     HAMMERPP_OT_clear_auto_hints,
 )
 

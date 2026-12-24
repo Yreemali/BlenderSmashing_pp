@@ -336,16 +336,6 @@ class HAMMERPP_OT_run_map(bpy.types.Operator):
         default="DEFAULT",
     )
     run_vbsp: bpy.props.BoolProperty(name="Run VBSP", default=True)
-    smart_hint: bpy.props.BoolProperty(
-        name="Smart Auto-Hint Visleaf Optimizer (-smarthint)",
-        description="Analyze walls/rooflines in C++20 vbsp to inject optimal visleaf split planes & .prt portals",
-        default=True,
-    )
-    smart_optimize_compile: bpy.props.BoolProperty(
-        name="Smart Map Optimize at Compile Time (Non-Destructive)",
-        description="Apply Auto-func_detail, Global NODRAW, Adaptive Lightmaps, Prop Fade & Cleaner ONLY to the compiled copy (editor map stays untouched)",
-        default=False,
-    )
     run_vvis: bpy.props.BoolProperty(name="Run VVIS", default=True)
     run_vrad: bpy.props.BoolProperty(name="Run VRAD", default=True)
     extra_args: bpy.props.StringProperty(
@@ -373,8 +363,6 @@ class HAMMERPP_OT_run_map(bpy.types.Operator):
         layout.prop(self, "preset")
         col = layout.column(align=True)
         col.prop(self, "run_vbsp")
-        col.prop(self, "smart_hint")
-        col.prop(self, "smart_optimize_compile")
         col.prop(self, "run_vvis")
         col.prop(self, "run_vrad")
         layout.prop(self, "extra_args")
@@ -393,14 +381,8 @@ class HAMMERPP_OT_run_map(bpy.types.Operator):
         vmf_path = st.current_vmf_path
         if not vmf_path:
             vmf_path = os.path.join(tempfile.gettempdir(), "hammerpp_untitled.vmf")
-        if self.smart_optimize_compile:
-            from ..tools import smart_optimizer
-            opt_vmf = os.path.splitext(vmf_path)[0] + "_optimized.vmf"
-            smart_optimizer.export_optimized_vmf_non_destructive(context, opt_vmf)
-            vmf_path = opt_vmf
-        else:
-            # Always export current scene edits (including newly placed hints/brushes) before compiling!
-            vmf_bridge.export_scene_to_vmf(context, vmf_path)
+        # Always export current scene edits before compiling
+        vmf_bridge.export_scene_to_vmf(context, vmf_path)
 
         # Capture any pre-existing LUMP_PAKFILE from sibling .bsp before compiling overwrites it
         existing_bsp = os.path.splitext(vmf_path)[0] + ".bsp"
@@ -457,8 +439,7 @@ class HAMMERPP_OT_run_map(bpy.types.Operator):
                 steps.append(("vbsp", [os.path.join(_COMPILER_DIR, f"vbsp{exe_ext}"), "-onlyents", *extra, vmf_path]))
             else:
                 if self.run_vbsp:
-                    bsp_flags = ["-smarthint"] if self.smart_hint else []
-                    steps.append(("vbsp", [os.path.join(_COMPILER_DIR, f"vbsp{exe_ext}"), *bsp_flags, *extra, vmf_path]))
+                    steps.append(("vbsp", [os.path.join(_COMPILER_DIR, f"vbsp{exe_ext}"), *extra, vmf_path]))
                 if self.run_vvis:
                     vis_flags = ["-fast"] if self.preset == "FAST" else []
                     steps.append(("vvis", [os.path.join(_COMPILER_DIR, f"vvis{exe_ext}"), *vis_flags, *extra, vmf_path]))
@@ -611,14 +592,13 @@ class HAMMERPP_OT_compile_and_play_gmod(bpy.types.Operator):
     """1-Click Fast Compile + Auto-Copy BSP + Launch directly into Garry's Mod (Ctrl+F9)."""
     bl_idname = "hammerpp.compile_and_play_gmod"
     bl_label = "Compile & Play in Garry's Mod (Ctrl+F9)"
-    bl_description = "Quickly compile the current map (vbsp -smarthint + vvis -fast + vrad -fast), copy .bsp to Garry's Mod maps/, and launch directly into the map"
+    bl_description = "Quickly compile the current map (vbsp + vvis -fast + vrad -ldr -fast), copy .bsp to Garry's Mod maps/, and launch directly into the map"
 
     def execute(self, context):
         return bpy.ops.hammerpp.run_map(
             "EXEC_DEFAULT",
             preset="FAST",
             run_vbsp=True,
-            smart_hint=True,
             run_vvis=True,
             run_vrad=True,
             auto_pack=True,
