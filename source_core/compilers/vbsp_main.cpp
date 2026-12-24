@@ -305,6 +305,23 @@ int main(int argc, char **argv) {
   std::vector<BspBrushSide> bsp_brushsides;
   std::vector<uint16_t> leaffaces;
   std::vector<uint16_t> leafbrushes;
+  std::vector<BspVertex> vertnormals;
+  std::vector<uint16_t> vertnormalindices;
+  std::unordered_map<std::string, uint16_t> vertnormal_map;
+
+  auto get_or_add_vertnormal = [&](const Vec3 &n) -> uint16_t {
+    int64_t nx = static_cast<int64_t>(std::llround(n.x * 1000.0));
+    int64_t ny = static_cast<int64_t>(std::llround(n.y * 1000.0));
+    int64_t nz = static_cast<int64_t>(std::llround(n.z * 1000.0));
+    std::string key = std::to_string(nx) + "," + std::to_string(ny) + "," + std::to_string(nz);
+    auto it = vertnormal_map.find(key);
+    if (it != vertnormal_map.end()) return it->second;
+    if (vertnormals.size() >= 65534) return static_cast<uint16_t>(vertnormals.size() - 1);
+    uint16_t idx = static_cast<uint16_t>(vertnormals.size());
+    vertnormals.push_back({{static_cast<float>(n.x), static_cast<float>(n.y), static_cast<float>(n.z)}});
+    vertnormal_map.emplace(std::move(key), idx);
+    return idx;
+  };
 
   auto get_or_add_texdata = [&](const std::string &mat) -> int32_t {
     auto it = mat_to_texdata.find(mat);
@@ -379,6 +396,13 @@ int main(int argc, char **argv) {
     bp.normal[1] = static_cast<float>(pl.normal.y);
     bp.normal[2] = static_cast<float>(pl.normal.z);
     bp.dist = static_cast<float>(pl.dist);
+    double ax = std::abs(pl.normal.x), ay = std::abs(pl.normal.y), az = std::abs(pl.normal.z);
+    if (ax >= 0.9999) bp.type = 0;
+    else if (ay >= 0.9999) bp.type = 1;
+    else if (az >= 0.9999) bp.type = 2;
+    else if (ax >= ay && ax >= az) bp.type = 3;
+    else if (ay >= ax && ay >= az) bp.type = 4;
+    else bp.type = 5;
     planes.push_back(bp);
     plane_map.emplace(std::move(key), pnum);
     return pnum;
@@ -397,7 +421,20 @@ int main(int argc, char **argv) {
     ti.textureVecs[1][1] = static_cast<float>(s.uv.vaxis.axis.y / vs);
     ti.textureVecs[1][2] = static_cast<float>(s.uv.vaxis.axis.z / vs);
     ti.textureVecs[1][3] = static_cast<float>(s.uv.vaxis.offset);
-    std::memcpy(ti.lightmapVecs, ti.textureVecs, sizeof(ti.textureVecs));
+    // Standard 16 HU per luxel for Source lightmapVecs
+    ti.lightmapVecs[0][0] = static_cast<float>(s.uv.uaxis.axis.x / 16.0);
+    ti.lightmapVecs[0][1] = static_cast<float>(s.uv.uaxis.axis.y / 16.0);
+    ti.lightmapVecs[0][2] = static_cast<float>(s.uv.uaxis.axis.z / 16.0);
+    ti.lightmapVecs[0][3] = 0.0f;
+    ti.lightmapVecs[1][0] = static_cast<float>(s.uv.vaxis.axis.x / 16.0);
+    ti.lightmapVecs[1][1] = static_cast<float>(s.uv.vaxis.axis.y / 16.0);
+    ti.lightmapVecs[1][2] = static_cast<float>(s.uv.vaxis.axis.z / 16.0);
+    ti.lightmapVecs[1][3] = 0.0f;
+    std::string ml = s.material;
+    std::transform(ml.begin(), ml.end(), ml.begin(), ::tolower);
+    if (ml.find("toolsskybox") != std::string::npos) {
+      ti.flags = 0x0004;  // SURF_SKY
+    }
     ti.texdata = get_or_add_texdata(s.material);
 
     // Quantize key so identical materials & aligned UVs share the same texinfo (< 12288 limit!)
@@ -454,13 +491,21 @@ int main(int argc, char **argv) {
         bf.firstedge = static_cast<int32_t>(surfedges.size());
         bf.numedges = static_cast<int16_t>(s.winding.size());
         bf.texinfo = ti_idx;
+        bf.surfaceFogVolumeID = -1;
         bf.area = static_cast<float>(s.winding.area());
+        bf.lightmapTextureMinsInLuxels[0] = 0;
+        bf.lightmapTextureMinsInLuxels[1] = 0;
+        bf.lightmapTextureSizeInLuxels[0] = 1;
+        bf.lightmapTextureSizeInLuxels[1] = 1;
+        bf.origFace = static_cast<int32_t>(faces.size());
         bf.smoothingGroups = static_cast<uint32_t>(s.uv.smoothing_groups);
 
+        uint16_t vn_idx = get_or_add_vertnormal(s.plane.normal);
         std::vector<uint16_t> face_verts;
         face_verts.reserve(s.winding.size());
         for (const auto &pt : s.winding.pts) {
           face_verts.push_back(get_or_add_vertex(pt.x, pt.y, pt.z));
+          vertnormalindices.push_back(vn_idx);
         }
         for (size_t k = 0; k < face_verts.size(); ++k) {
           BspEdge e{};
@@ -661,6 +706,7 @@ int main(int argc, char **argv) {
       bp.normal[1] = (sp.axis == 1) ? 1.0f : 0.0f;
       bp.normal[2] = (sp.axis == 2) ? 1.0f : 0.0f;
       bp.dist = static_cast<float>(sp.coord);
+      bp.type = sp.axis;
       int32_t pnum = static_cast<int32_t>(planes.size());
       planes.push_back(bp);
 
@@ -776,14 +822,44 @@ int main(int argc, char **argv) {
   bsp.set_lump_vec(LUMP_LEAFBRUSHES, leafbrushes);
   std::vector<BspArea> areas(2);  // Area 0 sentinel + Area 1 world
   std::vector<BspAreaPortal> areaportals(1);
+  std::vector<int32_t> occlusion_zero(3, 0);  // LUMP_OCCLUSION v2 header: 0 occluders, 0 polys, 0 vert indices
+  std::vector<uint16_t> faceids(faces.size(), 0);
+  std::vector<uint16_t> leaf_water_dist(leafs.size(), 65535);
+  std::vector<BspLeafAmbientIndex> leaf_amb_idx(leafs.size());
+  std::vector<BspLeafAmbientLighting> leaf_amb_lit;
+  leaf_amb_lit.reserve(leafs.size());
+  for (size_t i = 0; i < leafs.size(); ++i) {
+    if (i == 0) {
+      leaf_amb_idx[i].ambientSampleCount = 0;
+      leaf_amb_idx[i].firstAmbientSample = 0;
+    } else {
+      leaf_amb_idx[i].ambientSampleCount = 1;
+      leaf_amb_idx[i].firstAmbientSample = static_cast<uint16_t>(leaf_amb_lit.size());
+      BspLeafAmbientLighting amb{};
+      for (int s = 0; s < 6; ++s) {
+        amb.cube[s] = {160, 160, 165, 0};
+      }
+      leaf_amb_lit.push_back(amb);
+    }
+  }
+  uint32_t map_flags = 0;
 
+  bsp.set_lump_vec(LUMP_OCCLUSION, occlusion_zero);
+  bsp.set_lump_vec(LUMP_FACEIDS, faceids);
   bsp.set_lump_vec(LUMP_BRUSHES, bsp_brushes);
   bsp.set_lump_vec(LUMP_BRUSHSIDES, bsp_brushsides);
   bsp.set_lump_vec(LUMP_AREAS, areas);
   bsp.set_lump_vec(LUMP_AREAPORTALS, areaportals);
   bsp.set_lump_vec(LUMP_ORIGINALFACES, faces);
+  bsp.set_lump_vec(LUMP_VERTNORMALS, vertnormals);
+  bsp.set_lump_vec(LUMP_VERTNORMALINDICES, vertnormalindices);
   bsp.lumps[LUMP_TEXDATA_STRING_DATA].assign(texdata_string_data.begin(), texdata_string_data.end());
   bsp.set_lump_vec(LUMP_TEXDATA_STRING_TABLE, texdata_string_table);
+  bsp.set_lump_vec(LUMP_LEAFMINDISTTOWATER, leaf_water_dist);
+  bsp.set_lump_vec(LUMP_LEAF_AMBIENT_INDEX, leaf_amb_idx);
+  bsp.set_lump_vec(LUMP_LEAF_AMBIENT_LIGHTING, leaf_amb_lit);
+  bsp.lumps[LUMP_MAP_FLAGS].resize(sizeof(uint32_t));
+  std::memcpy(bsp.lumps[LUMP_MAP_FLAGS].data(), &map_flags, sizeof(uint32_t));
 
   if (!bsp.save(bsp_p.string(), &err)) {
     std::cerr << "Error writing BSP: " << err << "\n";

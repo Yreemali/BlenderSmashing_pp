@@ -49,8 +49,15 @@ bool BspFile::save(const std::string &path, std::string *err) const {
       offset = (offset + 3) & ~3;
       hdr.lumps[i].fileofs = offset;
       hdr.lumps[i].filelen = static_cast<int32_t>(lumps[i].size());
-      // Source BSP v20: LUMP_LEAFS (32-byte dleaf_t) & LUMP_FACES / LUMP_LIGHTING use version 1
-      hdr.lumps[i].version = (i == LUMP_LEAFS || i == LUMP_FACES || i == LUMP_LIGHTING) ? 1 : 0;
+      // Source BSP v20 lump versions matching Garry's Mod / Source 2009
+      if (i == LUMP_OCCLUSION) {
+        hdr.lumps[i].version = 2;
+      } else if (i == LUMP_LEAFS || i == LUMP_FACES || i == LUMP_LIGHTING ||
+                 i == LUMP_LEAF_AMBIENT_LIGHTING || i == LUMP_LEAF_AMBIENT_LIGHTING_HDR) {
+        hdr.lumps[i].version = 1;
+      } else {
+        hdr.lumps[i].version = 0;
+      }
       offset += hdr.lumps[i].filelen;
     }
   }

@@ -22,7 +22,9 @@ enum BspLumpId : size_t {
   LUMP_TEXINFO = 6,
   LUMP_FACES = 7,
   LUMP_LIGHTING = 8,
+  LUMP_OCCLUSION = 9,
   LUMP_LEAFS = 10,
+  LUMP_FACEIDS = 11,
   LUMP_EDGES = 12,
   LUMP_SURFEDGES = 13,
   LUMP_MODELS = 14,
@@ -34,10 +36,18 @@ enum BspLumpId : size_t {
   LUMP_AREAPORTALS = 21,
   LUMP_DISPINFO = 26,
   LUMP_ORIGINALFACES = 27,
+  LUMP_VERTNORMALS = 30,
+  LUMP_VERTNORMALINDICES = 31,
   LUMP_DISP_VERTS = 33,
   LUMP_TEXDATA_STRING_DATA = 43,
   LUMP_TEXDATA_STRING_TABLE = 44,
-  LUMP_DISP_TRIS = 48
+  LUMP_LEAFMINDISTTOWATER = 47,
+  LUMP_DISP_TRIS = 48,
+  LUMP_LEAF_AMBIENT_INDEX_HDR = 51,
+  LUMP_LEAF_AMBIENT_INDEX = 52,
+  LUMP_LEAF_AMBIENT_LIGHTING_HDR = 55,
+  LUMP_LEAF_AMBIENT_LIGHTING = 56,
+  LUMP_MAP_FLAGS = 59
 };
 
 #pragma pack(push, 1)
@@ -170,6 +180,19 @@ struct ColorRGBExp32 {
   uint8_t g = 0;
   uint8_t b = 0;
   int8_t exponent = 0;
+};
+
+struct BspLeafAmbientIndex {
+  uint16_t ambientSampleCount = 1;
+  uint16_t firstAmbientSample = 0;
+};
+
+struct BspLeafAmbientLighting {
+  ColorRGBExp32 cube[6]{};
+  uint8_t x = 128;
+  uint8_t y = 128;
+  uint8_t z = 128;
+  uint8_t pad = 0;
 };
 #pragma pack(pop)
 

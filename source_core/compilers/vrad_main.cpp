@@ -105,6 +105,7 @@ int main(int argc, char **argv) {
   std::string ent_str(bsp.lumps[LUMP_ENTITIES].begin(), bsp.lumps[LUMP_ENTITIES].end());
   auto lights = parse_lights_from_entities(ent_str);
   auto faces = bsp.get_lump_vec<BspFace>(LUMP_FACES);
+  auto texinfos = bsp.get_lump_vec<BspTexInfo>(LUMP_TEXINFO);
   auto planes = bsp.get_lump_vec<BspPlane>(LUMP_PLANES);
   auto verts = bsp.get_lump_vec<BspVertex>(LUMP_VERTEXES);
   auto edges = bsp.get_lump_vec<BspEdge>(LUMP_EDGES);
@@ -113,9 +114,13 @@ int main(int argc, char **argv) {
   std::vector<ColorRGBExp32> lightmap_data;
 
   for (auto &face : faces) {
+    if (face.texinfo >= 0 && static_cast<size_t>(face.texinfo) < texinfos.size() &&
+        (texinfos[face.texinfo].flags & 0x0404) != 0) {
+      face.lightofs = -1;
+      continue;
+    }
     int w = face.lightmapTextureSizeInLuxels[0] + 1;
     int h = face.lightmapTextureSizeInLuxels[1] + 1;
-    face.lightofs = static_cast<int32_t>(lightmap_data.size() * sizeof(ColorRGBExp32));
 
     // Face center & normal
     Vec3 center{};
@@ -135,7 +140,7 @@ int main(int argc, char **argv) {
            planes[face.planenum].normal[2]};
     }
 
-    double lr = 0.08, lg = 0.08, lb = 0.09;  // base ambient bounce
+    double lr = 0.25, lg = 0.25, lb = 0.27;  // base ambient bounce
     for (const auto &l : lights) {
       Vec3 d = l.origin - center;
       double dist = std::max(1.0, d.length());
@@ -147,6 +152,9 @@ int main(int argc, char **argv) {
     }
 
     ColorRGBExp32 sample = encode_rgb_exp32(lr, lg, lb);
+    // Source Engine lightmap format stores 1 average ColorRGBExp32 immediately BEFORE lightofs!
+    lightmap_data.push_back(sample);
+    face.lightofs = static_cast<int32_t>(lightmap_data.size() * sizeof(ColorRGBExp32));
     for (int t = 0; t < w * h; ++t) {
       lightmap_data.push_back(sample);
     }
