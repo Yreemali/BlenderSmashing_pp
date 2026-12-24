@@ -193,8 +193,11 @@ def _merge_pakfile_bytes(target_bsp: str, donor_pak: bytes) -> str:
     if len(tb) < 1036 or tb[:4] != b"VBSP":
         return ""
     lumps = []
+    old_ofs35 = 0
     for i in range(64):
         ofs, length, ver, fcc = struct.unpack_from("<iii4s", tb, 8 + i * 16)
+        if i == 35:
+            old_ofs35 = ofs
         data = bytes(tb[ofs:ofs + length]) if length > 0 else b""
         lumps.append([data, ver, fcc])
 
@@ -231,6 +234,17 @@ def _merge_pakfile_bytes(target_bsp: str, donor_pak: bytes) -> str:
             if pad:
                 body.extend(b"\x00" * pad)
                 cur_ofs += pad
+            if i == 35 and old_ofs35 > 0 and len(data) >= 4:
+                # LUMP_GAME_LUMP stores ABSOLUTE file offsets (dgamelump_t::fileofs)! Relocate by delta.
+                delta = cur_ofs - old_ofs35
+                if delta != 0:
+                    gl = bytearray(data)
+                    cnt = struct.unpack_from("<i", gl, 0)[0]
+                    for k in range(cnt):
+                        if 4 + (k + 1) * 16 <= len(gl):
+                            old_fo = struct.unpack_from("<i", gl, 4 + k * 16 + 8)[0]
+                            struct.pack_into("<i", gl, 4 + k * 16 + 8, old_fo + delta)
+                    data = bytes(gl)
             struct.pack_into("<iii4s", header, 8 + i * 16, cur_ofs, len(data), ver, fcc)
             body.extend(data)
             cur_ofs += len(data)
