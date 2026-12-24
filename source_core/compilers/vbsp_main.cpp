@@ -263,6 +263,7 @@ std::vector<SmartHintPlane> compute_smart_hint_planes(const std::vector<BrushSol
 
 int main(int argc, char **argv) {
   std::string vmf_path;
+  std::string pak_donor_bsp;
   bool smart_hint = false;
   int smart_hint_budget = 24;
   for (int i = 1; i < argc; ++i) {
@@ -271,6 +272,8 @@ int main(int argc, char **argv) {
       smart_hint = true;
     } else if (arg == "-smarthint-budget" && i + 1 < argc) {
       smart_hint_budget = std::clamp(std::atoi(argv[++i]), 2, 128);
+    } else if (arg == "-pakbsp" && i + 1 < argc) {
+      pak_donor_bsp = argv[++i];
     } else if (!arg.empty() && arg[0] != '-') {
       vmf_path = arg;
     }
@@ -423,19 +426,21 @@ int main(int argc, char **argv) {
     ti.textureVecs[1][1] = static_cast<float>(s.uv.vaxis.axis.y / vs);
     ti.textureVecs[1][2] = static_cast<float>(s.uv.vaxis.axis.z / vs);
     ti.textureVecs[1][3] = static_cast<float>(s.uv.vaxis.offset);
-    // Standard 16 HU per luxel for Source lightmapVecs
-    ti.lightmapVecs[0][0] = static_cast<float>(s.uv.uaxis.axis.x / 16.0);
-    ti.lightmapVecs[0][1] = static_cast<float>(s.uv.uaxis.axis.y / 16.0);
-    ti.lightmapVecs[0][2] = static_cast<float>(s.uv.uaxis.axis.z / 16.0);
+    // 32 HU per luxel so large faces (up to 1024 HU) fit cleanly inside 32 luxels without UV overflow
+    ti.lightmapVecs[0][0] = static_cast<float>(s.uv.uaxis.axis.x / 32.0);
+    ti.lightmapVecs[0][1] = static_cast<float>(s.uv.uaxis.axis.y / 32.0);
+    ti.lightmapVecs[0][2] = static_cast<float>(s.uv.uaxis.axis.z / 32.0);
     ti.lightmapVecs[0][3] = 0.0f;
-    ti.lightmapVecs[1][0] = static_cast<float>(s.uv.vaxis.axis.x / 16.0);
-    ti.lightmapVecs[1][1] = static_cast<float>(s.uv.vaxis.axis.y / 16.0);
-    ti.lightmapVecs[1][2] = static_cast<float>(s.uv.vaxis.axis.z / 16.0);
+    ti.lightmapVecs[1][0] = static_cast<float>(s.uv.vaxis.axis.x / 32.0);
+    ti.lightmapVecs[1][1] = static_cast<float>(s.uv.vaxis.axis.y / 32.0);
+    ti.lightmapVecs[1][2] = static_cast<float>(s.uv.vaxis.axis.z / 32.0);
     ti.lightmapVecs[1][3] = 0.0f;
     std::string ml = s.material;
     std::transform(ml.begin(), ml.end(), ml.begin(), ::tolower);
-    if (ml.find("toolsskybox") != std::string::npos) {
-      ti.flags = 0x0004;  // SURF_SKY
+    if (ml.find("toolsskybox2d") != std::string::npos) {
+      ti.flags = 0x0002 | 0x0400;  // SURF_SKY2D | SURF_NOLIGHT
+    } else if (ml.find("toolsskybox") != std::string::npos) {
+      ti.flags = 0x0004 | 0x0400;  // SURF_SKY | SURF_NOLIGHT
     }
     ti.texdata = get_or_add_texdata(s.material);
 
@@ -665,7 +670,7 @@ int main(int argc, char **argv) {
     leafs[0].area_flags = 0;
     leafs[1].contents = 0;
     leafs[1].cluster = 0;
-    leafs[1].area_flags = 1;
+    leafs[1].area_flags = static_cast<int16_t>(1 | (1 << 9));  // area=1, LEAF_FLAGS_SKY=1
     leafs[1].mins[0] = nodes[0].mins[0];
     leafs[1].mins[1] = nodes[0].mins[1];
     leafs[1].mins[2] = nodes[0].mins[2];
@@ -716,7 +721,7 @@ int main(int argc, char **argv) {
         BspLeaf lf{};
         lf.contents = 0;
         lf.cluster = static_cast<int16_t>(cid);
-        lf.area_flags = 1;
+        lf.area_flags = static_cast<int16_t>(1 | (1 << 9));  // area=1, LEAF_FLAGS_SKY=1
         lf.mins[0] = static_cast<int16_t>(std::clamp(box.mins.x, -32767.0, 32767.0));
         lf.mins[1] = static_cast<int16_t>(std::clamp(box.mins.y, -32767.0, 32767.0));
         lf.mins[2] = static_cast<int16_t>(std::clamp(box.mins.z, -32767.0, 32767.0));
@@ -902,9 +907,22 @@ int main(int argc, char **argv) {
   bsp.set_lump_vec(LUMP_TEXDATA_STRING_TABLE, texdata_string_table);
   bsp.set_lump_vec(LUMP_LEAFMINDISTTOWATER, leaf_water_dist);
   bsp.set_lump_vec(LUMP_LEAF_AMBIENT_INDEX, leaf_amb_idx);
+  bsp.set_lump_vec(LUMP_LEAF_AMBIENT_INDEX_HDR, leaf_amb_idx);
   bsp.set_lump_vec(LUMP_LEAF_AMBIENT_LIGHTING, leaf_amb_lit);
+  bsp.set_lump_vec(LUMP_LEAF_AMBIENT_LIGHTING_HDR, leaf_amb_lit);
   bsp.lumps[LUMP_MAP_FLAGS].resize(sizeof(uint32_t));
   std::memcpy(bsp.lumps[LUMP_MAP_FLAGS].data(), &map_flags, sizeof(uint32_t));
+
+  // Preserve embedded custom materials/skybox/models from a donor BSP's LUMP_PAKFILE (lump 40) if provided
+  if (!pak_donor_bsp.empty() && std::filesystem::exists(pak_donor_bsp)) {
+    BspFile donor;
+    std::string derr;
+    if (donor.load(pak_donor_bsp, &derr) && !donor.lumps[LUMP_PAKFILE].empty()) {
+      bsp.lumps[LUMP_PAKFILE] = std::move(donor.lumps[LUMP_PAKFILE]);
+      std::cout << "Packed LUMP_PAKFILE (" << (bsp.lumps[LUMP_PAKFILE].size() / 1048576.0)
+                << " MB) from " << pak_donor_bsp << "\n";
+    }
+  }
 
   if (!bsp.save(bsp_p.string(), &err)) {
     std::cerr << "Error writing BSP: " << err << "\n";

@@ -52,7 +52,8 @@ bool BspFile::save(const std::string &path, std::string *err) const {
       // Source BSP v20 lump versions matching Garry's Mod / Source 2009
       if (i == LUMP_OCCLUSION) {
         hdr.lumps[i].version = 2;
-      } else if (i == LUMP_LEAFS || i == LUMP_FACES || i == LUMP_LIGHTING ||
+      } else if (i == LUMP_LEAFS || i == LUMP_FACES || i == LUMP_FACES_HDR ||
+                 i == LUMP_LIGHTING || i == LUMP_LIGHTING_HDR ||
                  i == LUMP_LEAF_AMBIENT_LIGHTING || i == LUMP_LEAF_AMBIENT_LIGHTING_HDR) {
         hdr.lumps[i].version = 1;
       } else {
