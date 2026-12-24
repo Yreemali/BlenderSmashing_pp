@@ -66,23 +66,37 @@ class HAMMERPP_OT_unload_pointfile(bpy.types.Operator):
         return {"FINISHED"}
 
 
+class HAMMERPP_OT_copy_compile_log(bpy.types.Operator):
+    bl_idname = "hammerpp.copy_compile_log"
+    bl_label = "Copy to Clipboard"
+    bl_description = "Copy full Valve-format compile log to clipboard (compatible with Interlopers Compile Log Checker)"
+
+    def execute(self, context):
+        log_txt = context.scene.hammerpp.last_compile_log or ""
+        context.window_manager.clipboard = log_txt
+        self.report({"INFO"}, f"Copied compile log ({len(log_txt.splitlines())} lines) to clipboard.")
+        return {"FINISHED"}
+
+
 class HAMMERPP_OT_show_compile_log(bpy.types.Operator):
     bl_idname = "hammerpp.show_compile_log"
     bl_label = "Compile Process Window"
-    bl_description = "Display vbsp / vvis / vrad compile output log"
+    bl_description = "Display vbsp / vvis / vrad Valve-standard compile output log"
 
     def invoke(self, context, event):
-        return context.window_manager.invoke_props_dialog(self, width=640)
+        return context.window_manager.invoke_props_dialog(self, width=680)
 
     def draw(self, context):
         layout = self.layout
         st = context.scene.hammerpp
-        layout.label(text=st.compile_status or "Compile Output", icon="CONSOLE")
+        row = layout.row()
+        row.label(text=st.compile_status or "Compile Output", icon="CONSOLE")
+        row.operator("hammerpp.copy_compile_log", text="Copy to Clipboard", icon="COPYDOWN")
         box = layout.box()
         col = box.column(align=True)
         lines = (st.last_compile_log or "(No compile log yet)").splitlines()
-        for ln in lines[-28:]:
-            col.label(text=ln)
+        for ln in lines[-30:]:
+            col.label(text=ln[:120])
 
     def execute(self, context):
         return {"FINISHED"}
@@ -310,70 +324,213 @@ def _launch_bsp_in_gmod(bsp_path: str, map_name: str, windowed: bool = True,
     return True, f"Copied {dst_bsp} & launched Garry's Mod: {' '.join(cmd)}"
 
 
+def _expand_valve_macros(param_str: str, macros: dict) -> list:
+    """Expand standard Valve Hammer Expert compile macros ($file, $path, $gamedir, $bspdir, etc.)."""
+    import shlex
+    out = param_str or ""
+    # Replace longest keys first so $gamedir doesn't collide with $game
+    for k in sorted(macros.keys(), key=len, reverse=True):
+        out = out.replace(k, macros[k])
+    try:
+        return shlex.split(out, posix=(os.name != "nt"))
+    except Exception:
+        return [a for a in out.split() if a]
+
+
+def _format_valve_log_header(exe_display: str, params_list: list) -> str:
+    """Format standard Valve Hammer compile log header (Interlopers-compatible)."""
+    params_str = " ".join(f'"{p}"' if (" " in p and not p.startswith('"')) else p for p in params_list)
+    return (
+        "\n** Executing...\n"
+        f'** Command: "{exe_display}"\n'
+        f"** Parameters: {params_str}\n\n"
+    )
+
+
+def _write_valve_compile_log(vmf_path: str, text: str) -> str:
+    """Write standard Valve Hammer `<mapname>.log` next to `<mapname>.vmf`."""
+    log_path = os.path.splitext(vmf_path)[0] + ".log"
+    try:
+        with open(log_path, "w", encoding="utf-8", errors="replace") as f:
+            f.write(text)
+        return log_path
+    except Exception:
+        return ""
+
+
 class HAMMERPP_OT_run_map(bpy.types.Operator):
     bl_idname = "hammerpp.run_map"
     bl_label = "Run Map (F9)"
-    bl_description = "Compile map with vbsp, vvis, vrad and optionally launch directly in Garry's Mod (F9)"
+    bl_description = "Valve Hammer standard Run Map dialog (Normal & Expert modes, vbsp/vvis/vrad, Copy File, .log output, and launch in Garry's Mod)"
 
+    # Valve Hammer Normal vs Expert mode toggle
+    expert_mode: bpy.props.BoolProperty(
+        name="Expert Mode",
+        default=False,
+        description="Switch between Valve Hammer Normal Mode (BSP/VIS/RAD radio buttons) and Expert Mode (presets & $macro parameters)",
+    )
     compiler_backend: bpy.props.EnumProperty(
-        name="Compiler Backend",
+        name="Compiler",
         items=[
-            ("AUTO", "Auto (GMod Official 64-bit if installed)", "Uses official Garry's Mod 64-bit vbsp/vvis/vrad (full shadows, 3D skybox, static props, physics) when installed; falls back to native C++20 compilers"),
-            ("GMOD_OFFICIAL", "Garry's Mod Official 64-bit (Proton/Wine)", "Full Source Engine vbsp.exe + vvis.exe + vrad.exe (authentic lighting, shadows, 3D skybox, prop_static)"),
-            ("NATIVE_SOURCE_CORE", "Native Linux Built-in (source_core)", "Fast built-in clean-room C++20 vbsp/vvis/vrad"),
+            ("AUTO", "Valve Source SDK / GMod 64-bit (Auto)", "Uses official Garry's Mod 64-bit vbsp/vvis/vrad when installed; falls back to built-in native compilers"),
+            ("GMOD_OFFICIAL", "Garry's Mod 64-bit (vbsp/vvis/vrad.exe)", "Official Source Engine 64-bit compilers (via Wine/Proton on Linux)"),
+            ("NATIVE_SOURCE_CORE", "Built-in Native (source_core)", "Built-in native Linux C++20 vbsp/vvis/vrad"),
         ],
         default="AUTO",
     )
-    preset: bpy.props.EnumProperty(
-        name="Compile Preset",
+
+    # --- Valve Hammer NORMAL MODE controls (exact Valve spec) ---
+    run_bsp: bpy.props.EnumProperty(
+        name="Run BSP",
         items=[
-            ("DEFAULT", "Default (Full LDR + Prop Lighting)", "Normal VBSP + VVIS + VRAD (-ldr -staticproplighting -textureshadows)"),
-            ("FAST", "Fast (Quick Test)", "Fast VVIS (-fast) + Fast VRAD (-ldr -fast)"),
-            ("FINAL_LDR", "Final LDR (Production)", "Full compile with -ldr -final -staticproplighting -textureshadows"),
-            ("FINAL_HDR", "Final HDR (Expert)", "Full compile with -both -final -staticproplighting -textureshadows"),
-            ("ONLY_ENTS", "Entities Only", "Re-embed updated entities without rebuilding BSP/VIS/RAD"),
+            ("NO", "No", "Skip VBSP"),
+            ("NORMAL", "Normal", "Standard VBSP geometry & BSP tree compile"),
+            ("ONLY_ENTS", "Only entities", "Run VBSP with -onlyents (updates entities without rebuilding geometry)"),
+        ],
+        default="NORMAL",
+    )
+    run_vis: bpy.props.EnumProperty(
+        name="Run VIS",
+        items=[
+            ("NO", "No", "Skip VVIS"),
+            ("NORMAL", "Normal", "Full VVIS portal visibility compile"),
+            ("FAST", "Fast", "Fast VVIS (-fast) quick preview visibility"),
+        ],
+        default="NORMAL",
+    )
+    run_rad: bpy.props.EnumProperty(
+        name="Run RAD",
+        items=[
+            ("NO", "No", "Skip VRAD"),
+            ("NORMAL", "Normal", "Full VRAD radiosity lighting compile"),
+            ("FAST", "Fast", "Fast VRAD (-fast) quick preview lighting"),
+        ],
+        default="NORMAL",
+    )
+    hdr_compile: bpy.props.BoolProperty(
+        name="HDR (-both)",
+        default=False,
+        description="Valve Hammer HDR checkbox: Off = standard LDR (-ldr), On = compile both LDR and HDR (-both)",
+    )
+
+    # --- Valve Hammer EXPERT MODE configurations & per-tool macro parameters ---
+    preset: bpy.props.EnumProperty(
+        name="Configurations",
+        items=[
+            ("DEFAULT", "Default", "Standard VBSP + VVIS + VRAD (-ldr)"),
+            ("FAST", "Fast", "VBSP + VVIS (-fast) + VRAD (-ldr -fast)"),
+            ("FINAL_LDR", "LDR Final Compile", "VBSP + VVIS + VRAD (-ldr -final -staticproplighting -textureshadows)"),
+            ("HDR_ONLY", "HDR Only", "VBSP + VVIS + VRAD (-hdr)"),
+            ("HDR_FULL", "HDR Full Compile -final (slow!)", "VBSP + VVIS + VRAD (-both -final)"),
+            ("FINAL_HDR", "Full Compile -both -final (staticprop lighting)", "VBSP + VVIS + VRAD (-both -final -staticproplighting -textureshadows)"),
+            ("ONLY_ENTS", "Only Entities", "VBSP (-onlyents) + Copy File"),
         ],
         default="DEFAULT",
     )
-    run_vbsp: bpy.props.BoolProperty(name="Run VBSP", default=True)
-    run_vvis: bpy.props.BoolProperty(name="Run VVIS", default=True)
-    run_vrad: bpy.props.BoolProperty(name="Run VRAD", default=True)
-    extra_args: bpy.props.StringProperty(
-        name="Extra Expert Args",
-        default="",
-        description="Optional extra flags passed to compilers (e.g. -final -staticproplighting)",
+    bsp_params: bpy.props.StringProperty(
+        name="VBSP Params",
+        default="-game $gamedir $path/$file",
+        description="Valve Expert parameters for $bsp_exe (supports $gamedir, $path, $file, $bspdir)",
     )
-    auto_pack: bpy.props.BoolProperty(name="Auto-Pack Custom Assets into BSP (LUMP 40)", default=True)
-    run_game: bpy.props.BoolProperty(name="Launch Map in Garry's Mod after compile", default=True)
+    vis_params: bpy.props.StringProperty(
+        name="VVIS Params",
+        default="-game $gamedir $path/$file",
+        description="Valve Expert parameters for $vis_exe",
+    )
+    rad_params: bpy.props.StringProperty(
+        name="VRAD Params",
+        default="-ldr -staticproplighting -textureshadows -game $gamedir $path/$file",
+        description="Valve Expert parameters for $light_exe",
+    )
+
+    # --- Common Valve Hammer Run Map options ---
+    extra_args: bpy.props.StringProperty(
+        name="Additional Compiler Args",
+        default="",
+        description="Optional extra flags passed to compilers",
+    )
+    copy_to_maps: bpy.props.BoolProperty(
+        name="Copy BSP to Game Maps ($bspdir)",
+        default=True,
+        description="Standard Valve Hammer `Copy File $path\\$file.bsp $bspdir\\$file.bsp` step",
+    )
+    auto_pack: bpy.props.BoolProperty(
+        name="Preserve / Auto-Pack Custom Assets (LUMP 40)",
+        default=True,
+    )
+    dont_run_game: bpy.props.BoolProperty(
+        name="Don't run the game after compiling",
+        default=False,
+        description="Standard Valve Hammer checkbox: when checked, compiles & copies BSP without launching Garry's Mod",
+    )
     gmod_windowed: bpy.props.BoolProperty(name="Windowed Borderless (-windowed -noborder)", default=True)
     gmod_vis_debug: bpy.props.BoolProperty(
-        name="Visleaf Debug Overlay in GMod (+mat_leafvis 1)",
-        description="Automatically enables sv_cheats 1 and mat_leafvis 1 in Garry's Mod to inspect hint/visleaf cuts live",
+        name="Visleaf Debug Overlay (+sv_cheats 1 +mat_leafvis 1)",
         default=False,
     )
-    gmod_args: bpy.props.StringProperty(name="GMod Launch Args", default="-dev -console -novid")
-    show_log_when_done: bpy.props.BoolProperty(name="Show Compile Log Window", default=True)
+    gmod_args: bpy.props.StringProperty(
+        name="Additional game parameters",
+        default="-dev -console -allowdebug -novid",
+    )
+    show_log_when_done: bpy.props.BoolProperty(
+        name="Wait for keypress when done compiling (Show Log)",
+        default=True,
+    )
+
+    # Legacy compatibility flags (used by headless scripts / Ctrl+F9)
+    run_vbsp: bpy.props.BoolProperty(name="Run VBSP (compat)", default=True, options={"HIDDEN"})
+    run_vvis: bpy.props.BoolProperty(name="Run VVIS (compat)", default=True, options={"HIDDEN"})
+    run_vrad: bpy.props.BoolProperty(name="Run VRAD (compat)", default=True, options={"HIDDEN"})
+    run_game: bpy.props.BoolProperty(name="Run Game (compat)", default=True, options={"HIDDEN"})
 
     def invoke(self, context, event):
-        return context.window_manager.invoke_props_dialog(self, width=460)
+        return context.window_manager.invoke_props_dialog(self, width=500)
 
     def draw(self, context):
         layout = self.layout
-        layout.prop(self, "compiler_backend")
-        layout.prop(self, "preset")
-        col = layout.column(align=True)
-        col.prop(self, "run_vbsp")
-        col.prop(self, "run_vvis")
-        col.prop(self, "run_vrad")
+        top = layout.row(align=True)
+        top.prop(self, "compiler_backend", text="")
+        top.prop(self, "expert_mode", text="Expert..." if not self.expert_mode else "Normal...", toggle=True)
+
+        if not self.expert_mode:
+            # Official Valve Hammer Normal Mode layout
+            box = layout.box()
+            row = box.row(align=True)
+            row.label(text="Run BSP:")
+            row.prop(self, "run_bsp", expand=True)
+
+            row = box.row(align=True)
+            row.label(text="Run VIS:")
+            row.prop(self, "run_vis", expand=True)
+
+            row = box.row(align=True)
+            row.label(text="Run RAD:")
+            row.prop(self, "run_rad", expand=True)
+
+            row = box.row()
+            row.prop(self, "hdr_compile")
+        else:
+            # Official Valve Hammer Expert Mode layout
+            box = layout.box()
+            box.prop(self, "preset")
+            box.separator()
+            box.label(text="Macros: $gamedir  $bspdir  $path  $file", icon="INFO")
+            box.prop(self, "bsp_params")
+            box.prop(self, "vis_params")
+            box.prop(self, "rad_params")
+
         layout.prop(self, "extra_args")
-        layout.prop(self, "auto_pack")
-        layout.separator()
-        box = layout.box()
-        box.prop(self, "run_game")
-        if self.run_game:
-            box.prop(self, "gmod_windowed")
-            box.prop(self, "gmod_vis_debug")
-            box.prop(self, "gmod_args")
+        row_c = layout.row(align=True)
+        row_c.prop(self, "copy_to_maps")
+        row_c.prop(self, "auto_pack")
+
+        gbox = layout.box()
+        gbox.prop(self, "dont_run_game")
+        if not self.dont_run_game:
+            gbox.prop(self, "gmod_args")
+            r2 = gbox.row(align=True)
+            r2.prop(self, "gmod_windowed")
+            r2.prop(self, "gmod_vis_debug")
         layout.prop(self, "show_log_when_done")
 
     def execute(self, context):
@@ -381,12 +538,12 @@ class HAMMERPP_OT_run_map(bpy.types.Operator):
         vmf_path = st.current_vmf_path
         if not vmf_path:
             vmf_path = os.path.join(tempfile.gettempdir(), "hammerpp_untitled.vmf")
-        # Always export current scene edits before compiling
+        # Always export current scene edits before compiling (Valve Hammer auto-saves VMF on F9)
         vmf_bridge.export_scene_to_vmf(context, vmf_path)
 
         # Capture any pre-existing LUMP_PAKFILE from sibling .bsp before compiling overwrites it
-        existing_bsp = os.path.splitext(vmf_path)[0] + ".bsp"
-        donor_pak_bytes = _extract_pakfile_bytes(existing_bsp) if self.auto_pack else b""
+        bsp_target = os.path.splitext(vmf_path)[0] + ".bsp"
+        donor_pak_bytes = _extract_pakfile_bytes(bsp_target) if self.auto_pack else b""
 
         gmod_comp = None
         if self.compiler_backend == "GMOD_OFFICIAL":
@@ -396,8 +553,27 @@ class HAMMERPP_OT_run_map(bpy.types.Operator):
 
         exe_ext = ".exe" if os.name == "nt" else ""
         extra = [a for a in self.extra_args.split() if a]
-        steps = []
+        steps = []  # list of (stage_name, display_exe, params_for_log, full_cmd)
         proc_env = None
+
+        def _win_path(p: str) -> str:
+            if os.name == "nt":
+                return p
+            ap = os.path.abspath(p)
+            return f"Z:{ap}" if ap.startswith("/") else ap
+
+        # Resolve effective stage modes from Normal vs Expert mode
+        if self.expert_mode:
+            eff_bsp = "ONLY_ENTS" if self.preset == "ONLY_ENTS" else ("NORMAL" if self.run_vbsp else "NO")
+            eff_vis = "NO" if self.preset == "ONLY_ENTS" else ("FAST" if self.preset == "FAST" else ("NORMAL" if self.run_vvis else "NO"))
+            eff_rad = "NO" if self.preset == "ONLY_ENTS" else ("FAST" if self.preset == "FAST" else ("NORMAL" if self.run_vrad else "NO"))
+        else:
+            eff_bsp = self.run_bsp if self.run_vbsp else "NO"
+            eff_vis = self.run_vis if self.run_vvis else "NO"
+            eff_rad = self.run_rad if self.run_vrad else "NO"
+            if eff_bsp == "ONLY_ENTS":
+                eff_vis = "NO"
+                eff_rad = "NO"
 
         if gmod_comp is not None:
             proc_env = os.environ.copy()
@@ -405,82 +581,113 @@ class HAMMERPP_OT_run_map(bpy.types.Operator):
                 proc_env["WINEPREFIX"] = gmod_comp["wineprefix"]
             proc_env["WINEDEBUG"] = "-all"
 
-            def _win_path(p: str) -> str:
-                if os.name == "nt":
-                    return p
-                ap = os.path.abspath(p)
-                return f"Z:{ap}" if ap.startswith("/") else ap
+            vmf_dir = _win_path(os.path.dirname(os.path.abspath(vmf_path)))
+            map_stem = os.path.splitext(os.path.basename(vmf_path))[0]
+            game_dir_w = _win_path(gmod_comp["game_dir"])
+            bsp_dir_w = _win_path(os.path.join(gmod_comp["game_dir"], "maps"))
+            macros = {
+                "$bsp_exe": gmod_comp["vbsp"],
+                "$vis_exe": gmod_comp["vvis"],
+                "$light_exe": gmod_comp["vrad"],
+                "$gamedir": game_dir_w,
+                "$bspdir": bsp_dir_w,
+                "$path": vmf_dir,
+                "$file": map_stem,
+                "$ext": ".vmf",
+            }
 
-            def _gmod_cmd(tool_key: str, flags: list, target_path: str) -> list:
+            def _add_gmod_step(tool_key: str, flags: list, target_path: str, expert_tpl: str = ""):
                 base = [gmod_comp["wine"], gmod_comp[tool_key]] if gmod_comp["wine"] else [gmod_comp[tool_key]]
-                return [*base, *flags, "-game", _win_path(gmod_comp["game_dir"]), _win_path(target_path)]
+                if self.expert_mode and expert_tpl.strip() and "$file" in expert_tpl:
+                    params = [*flags, *_expand_valve_macros(expert_tpl, macros), *extra]
+                else:
+                    params = [*flags, "-game", game_dir_w, *extra, _win_path(target_path)]
+                steps.append((tool_key, gmod_comp[tool_key], params, [*base, *params]))
 
-            bsp_target = os.path.splitext(vmf_path)[0] + ".bsp"
-            if self.preset == "ONLY_ENTS":
-                steps.append(("vbsp", _gmod_cmd("vbsp", ["-onlyents", *extra], vmf_path)))
-            else:
-                if self.run_vbsp:
-                    steps.append(("vbsp", _gmod_cmd("vbsp", [*extra], vmf_path)))
-                if self.run_vvis:
-                    vis_flags = ["-fast"] if self.preset == "FAST" else []
-                    steps.append(("vvis", _gmod_cmd("vvis", [*vis_flags, *extra], bsp_target)))
-                if self.run_vrad:
+            if eff_bsp == "ONLY_ENTS":
+                _add_gmod_step("vbsp", ["-onlyents"], vmf_path)
+            elif eff_bsp == "NORMAL":
+                _add_gmod_step("vbsp", [], vmf_path, self.bsp_params if self.expert_mode else "")
+
+            if eff_vis != "NO":
+                vis_flags = ["-fast"] if eff_vis == "FAST" else []
+                _add_gmod_step("vvis", vis_flags, bsp_target, self.vis_params if self.expert_mode else "")
+
+            if eff_rad != "NO":
+                if self.expert_mode:
                     if self.preset == "FAST":
                         rad_flags = ["-ldr", "-fast"]
                     elif self.preset == "FINAL_LDR":
                         rad_flags = ["-ldr", "-final", "-staticproplighting", "-textureshadows"]
+                    elif self.preset == "HDR_ONLY":
+                        rad_flags = ["-hdr"]
+                    elif self.preset == "HDR_FULL":
+                        rad_flags = ["-both", "-final"]
                     elif self.preset == "FINAL_HDR":
                         rad_flags = ["-both", "-final", "-staticproplighting", "-textureshadows"]
                     else:
-                        rad_flags = ["-ldr", "-staticproplighting", "-textureshadows"]
-                    steps.append(("vrad", _gmod_cmd("vrad", [*rad_flags, *extra], bsp_target)))
+                        rad_flags = []
+                    _add_gmod_step("vrad", rad_flags, bsp_target, self.rad_params)
+                else:
+                    rad_flags = ["-both"] if self.hdr_compile else ["-ldr"]
+                    if eff_rad == "FAST":
+                        rad_flags.append("-fast")
+                    _add_gmod_step("vrad", rad_flags, bsp_target)
         else:
-            if self.preset == "ONLY_ENTS":
-                steps.append(("vbsp", [os.path.join(_COMPILER_DIR, f"vbsp{exe_ext}"), "-onlyents", *extra, vmf_path]))
-            else:
-                if self.run_vbsp:
-                    steps.append(("vbsp", [os.path.join(_COMPILER_DIR, f"vbsp{exe_ext}"), *extra, vmf_path]))
-                if self.run_vvis:
-                    vis_flags = ["-fast"] if self.preset == "FAST" else []
-                    steps.append(("vvis", [os.path.join(_COMPILER_DIR, f"vvis{exe_ext}"), *vis_flags, *extra, vmf_path]))
-                if self.run_vrad:
-                    rad_flags = (
-                        ["-fast"] if self.preset == "FAST"
-                        else (["-both", "-final", "-staticproplighting", "-textureshadows"] if self.preset == "FINAL_HDR" else [])
-                    )
-                    steps.append(("vrad", [os.path.join(_COMPILER_DIR, f"vrad{exe_ext}"), *rad_flags, *extra, vmf_path]))
+            def _add_native_step(tool_key: str, flags: list, target_path: str):
+                exe_p = os.path.join(_COMPILER_DIR, f"{tool_key}{exe_ext}")
+                params = [*flags, *extra, target_path]
+                steps.append((tool_key, exe_p, params, [exe_p, *params]))
+
+            if eff_bsp == "ONLY_ENTS":
+                _add_native_step("vbsp", ["-onlyents"], vmf_path)
+            elif eff_bsp == "NORMAL":
+                _add_native_step("vbsp", [], vmf_path)
+            if eff_vis != "NO":
+                _add_native_step("vvis", ["-fast"] if eff_vis == "FAST" else [], vmf_path)
+            if eff_rad != "NO":
+                rad_flags = ["-fast"] if eff_rad == "FAST" else (["-both"] if self.hdr_compile else [])
+                _add_native_step("vrad", rad_flags, vmf_path)
 
         if bpy.app.background:
             logs = []
             leaked = False
-            for name, cmd in steps:
-                proc = subprocess.run(cmd, capture_output=True, text=True)
-                logs.append(f"=== {name.upper()} (rc={proc.returncode}) ===\n{proc.stdout}{proc.stderr}")
+            for name, disp_exe, params, cmd in steps:
+                hdr = _format_valve_log_header(disp_exe, params)
+                proc = subprocess.run(cmd, capture_output=True, text=True, env=proc_env)
+                logs.append(f"{hdr}{proc.stdout}{proc.stderr}")
                 if "**** leaked ****" in proc.stdout:
                     leaked = True
+                    # Valve Hammer standard: stop immediately on VBSP leak (never run VVIS/VRAD on leaked map!)
+                    break
                 if proc.returncode != 0:
-                    st.last_compile_log = "\n".join(logs)
+                    full_log = "\n".join(logs)
+                    st.last_compile_log = full_log
+                    _write_valve_compile_log(vmf_path, full_log)
                     st.compile_status = f"Compile FAILED in {name}"
                     self.report({"ERROR"}, f"{name} failed (rc={proc.returncode})")
                     return {"CANCELLED"}
-            st.last_compile_log = "\n".join(logs)
+            full_log = "\n".join(logs)
+            st.last_compile_log = full_log
+            _write_valve_compile_log(vmf_path, full_log)
             if leaked:
-                st.compile_status = "Compile finished with LEAK!"
+                st.compile_status = "Compile stopped: **** LEAKED ****"
                 lin_path = os.path.splitext(vmf_path)[0] + ".lin"
                 if os.path.exists(lin_path) and sc is not None:
                     pts = sc.load_pointfile(lin_path)
                     grid2d.set_pointfile_points([(p.x, p.y, p.z) for p in pts])
-                self.report({"WARNING"}, "Map compiled with LEAK! Pointfile auto-loaded.")
+                self.report({"WARNING"}, "Map leaked! Stopped before VVIS/VRAD and auto-loaded pointfile.")
             else:
                 st.compile_status = f"Compile OK: {os.path.basename(vmf_path).replace('.vmf', '.bsp')}"
-                self.report({"INFO"}, f"Compile succeeded: {os.path.splitext(vmf_path)[0]}.bsp")
+                self.report({"INFO"}, f"Compile succeeded: {bsp_target}")
             return {"FINISHED"}
 
-        # Non-blocking async compile in GUI mode with live status bar + popup log window
+        # Non-blocking async compile in GUI mode with Valve-standard .log output & status bar
         st.compile_status = "Compiling: starting..."
-        st.last_compile_log = f"Compiling {vmf_path}...\n"
+        st.last_compile_log = f"Valve Hammer Compile Process — {vmf_path}\n"
         show_popup = self.show_log_when_done
-        launch_game = self.run_game
+        launch_game = (not self.dont_run_game) and self.run_game
+        do_copy = self.copy_to_maps
         gmod_windowed = self.gmod_windowed
         gmod_vis_debug = self.gmod_vis_debug
         gmod_args = self.gmod_args
@@ -492,13 +699,28 @@ class HAMMERPP_OT_run_map(bpy.types.Operator):
                 for area in win.screen.areas:
                     area.tag_redraw()
 
+        def _finish_compile(scene_st):
+            full_log = "\n".join(state_box["logs"])
+            log_file = _write_valve_compile_log(vmf_path, full_log)
+            if log_file:
+                state_box["logs"].append(f"\n** Wrote compile log: {log_file}")
+                full_log = "\n".join(state_box["logs"])
+            scene_st.last_compile_log = full_log
+            _redraw_all()
+            if show_popup:
+                try:
+                    win = bpy.context.window_manager.windows[0]
+                    with bpy.context.temp_override(window=win):
+                        bpy.ops.hammerpp.show_compile_log("INVOKE_DEFAULT")
+                except Exception:
+                    pass
+
         def _compile_poll():
             scene_st = bpy.context.scene.hammerpp
             if state_box["proc"] is None:
-                if state_box["idx"] >= len(steps):
-                    scene_st.last_compile_log = "\n".join(state_box["logs"])
+                if state_box["idx"] >= len(steps) or state_box["leaked"]:
                     if state_box["leaked"]:
-                        scene_st.compile_status = "Compile LEAK! (Pointfile loaded)"
+                        scene_st.compile_status = "Compile STOPPED: **** LEAKED **** (Pointfile loaded)"
                         lin_path = os.path.splitext(vmf_path)[0] + ".lin"
                         if os.path.exists(lin_path) and sc is not None:
                             pts = sc.load_pointfile(lin_path)
@@ -511,17 +733,28 @@ class HAMMERPP_OT_run_map(bpy.types.Operator):
                                 try:
                                     merge_msg = _merge_pakfile_bytes(bsp_path, donor_pak_bytes)
                                     if merge_msg:
-                                        state_box["logs"].append(f"=== PAKFILE PRESERVATION ===\n{merge_msg}")
+                                        state_box["logs"].append(f"\n** Pakfile Preservation: {merge_msg}")
                                 except Exception as exc:
-                                    state_box["logs"].append(f"Pakfile merge failed: {exc}")
+                                    state_box["logs"].append(f"\nPakfile merge failed: {exc}")
                             try:
                                 from ..tools import bsp_autopacker
                                 pack_msg = bsp_autopacker.auto_pack_bsp(vmf_path, bsp_path)
-                                state_box["logs"].append(f"=== AUTO-PACKER ===\n{pack_msg}")
-                                scene_st.last_compile_log = "\n".join(state_box["logs"])
+                                state_box["logs"].append(f"\n** Auto-Packer: {pack_msg}")
                             except Exception as exc:
-                                state_box["logs"].append(f"Auto-Pack failed: {exc}")
-                                scene_st.last_compile_log = "\n".join(state_box["logs"])
+                                state_box["logs"].append(f"\nAuto-Pack failed: {exc}")
+                        if do_copy and os.path.isfile(bsp_path):
+                            import shutil
+                            gmod_maps = _find_gmod_maps_dir()
+                            if gmod_maps:
+                                dst_bsp = os.path.join(gmod_maps, f"{map_name}.bsp")
+                                state_box["logs"].append(_format_valve_log_header("Copy File", [bsp_path, dst_bsp]))
+                                try:
+                                    shutil.copy2(bsp_path, dst_bsp)
+                                    prt_src = os.path.splitext(bsp_path)[0] + ".prt"
+                                    if os.path.isfile(prt_src):
+                                        shutil.copy2(prt_src, os.path.join(gmod_maps, f"{map_name}.prt"))
+                                except Exception as exc:
+                                    state_box["logs"].append(f"Copy File failed: {exc}")
                         scene_st.compile_status = f"Compile OK: {map_name}.bsp"
                         if launch_game and os.path.isfile(bsp_path):
                             try:
@@ -531,25 +764,16 @@ class HAMMERPP_OT_run_map(bpy.types.Operator):
                                     vis_debug=gmod_vis_debug,
                                     extra_args=gmod_args,
                                 )
-                                state_box["logs"].append(f"=== GARRY'S MOD IN-GAME PREVIEW ===\n{msg}")
-                                scene_st.last_compile_log = "\n".join(state_box["logs"])
+                                state_box["logs"].append(_format_valve_log_header("steam.exe", ["-applaunch", "4000", "+map", map_name]) + msg)
                                 if ok:
                                     scene_st.compile_status = f"Launched in Garry's Mod: {map_name}"
                                 else:
                                     scene_st.compile_status = f"Compile OK (GMod not found): {map_name}.bsp"
                             except Exception as exc:
                                 state_box["logs"].append(f"Launch game failed: {exc}")
-                                scene_st.last_compile_log = "\n".join(state_box["logs"])
-                    _redraw_all()
-                    if show_popup:
-                        try:
-                            win = bpy.context.window_manager.windows[0]
-                            with bpy.context.temp_override(window=win):
-                                bpy.ops.hammerpp.show_compile_log("INVOKE_DEFAULT")
-                        except Exception:
-                            pass
+                    _finish_compile(scene_st)
                     return None
-                name, cmd = steps[state_box["idx"]]
+                name, disp_exe, params, cmd = steps[state_box["idx"]]
                 scene_st.compile_status = f"Compiling: {name.upper()}..."
                 _redraw_all()
                 state_box["proc"] = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=proc_env)
@@ -561,48 +785,45 @@ class HAMMERPP_OT_run_map(bpy.types.Operator):
                 return 0.1
 
             out, err = proc.communicate()
-            name = steps[state_box["idx"]][0]
-            log_chunk = f"=== {name.upper()} (rc={rc}) ===\n{out}{err}"
+            name, disp_exe, params, _cmd = steps[state_box["idx"]]
+            hdr = _format_valve_log_header(disp_exe, params)
+            log_chunk = f"{hdr}{out}{err}"
             print(log_chunk)
             state_box["logs"].append(log_chunk)
             scene_st.last_compile_log = "\n".join(state_box["logs"])
             if "**** leaked ****" in out:
                 state_box["leaked"] = True
+                state_box["logs"].append("\n** Map LEAKED! Stopping compile before VVIS/VRAD (Valve Hammer standard).")
             state_box["proc"] = None
             if rc != 0:
                 scene_st.compile_status = f"Compile FAILED in {name.upper()} (rc={rc})"
-                _redraw_all()
-                if show_popup:
-                    try:
-                        win = bpy.context.window_manager.windows[0]
-                        with bpy.context.temp_override(window=win):
-                            bpy.ops.hammerpp.show_compile_log("INVOKE_DEFAULT")
-                    except Exception:
-                        pass
+                _finish_compile(scene_st)
                 return None
             state_box["idx"] += 1
             return 0.05
 
         bpy.app.timers.register(_compile_poll, first_interval=0.05)
-        self.report({"INFO"}, "Compiling map in background (see status bar / Compile Process Window)...")
+        self.report({"INFO"}, "Compiling map in background (Valve Hammer standard — see Compile Process Window)...")
         return {"FINISHED"}
 
 
 class HAMMERPP_OT_compile_and_play_gmod(bpy.types.Operator):
-    """1-Click Fast Compile + Auto-Copy BSP + Launch directly into Garry's Mod (Ctrl+F9)."""
+    """1-Click Fast Compile + Copy BSP + Launch directly into Garry's Mod (Ctrl+F9)."""
     bl_idname = "hammerpp.compile_and_play_gmod"
     bl_label = "Compile & Play in Garry's Mod (Ctrl+F9)"
-    bl_description = "Quickly compile the current map (vbsp + vvis -fast + vrad -ldr -fast), copy .bsp to Garry's Mod maps/, and launch directly into the map"
+    bl_description = "Quickly compile the current map (VBSP Normal + VVIS Fast + VRAD Fast), copy .bsp to $bspdir, and launch directly into Garry's Mod"
 
     def execute(self, context):
         return bpy.ops.hammerpp.run_map(
             "EXEC_DEFAULT",
-            preset="FAST",
-            run_vbsp=True,
-            run_vvis=True,
-            run_vrad=True,
+            expert_mode=False,
+            run_bsp="NORMAL",
+            run_vis="FAST",
+            run_rad="FAST",
+            hdr_compile=False,
+            copy_to_maps=True,
             auto_pack=True,
-            run_game=True,
+            dont_run_game=False,
             gmod_windowed=True,
             gmod_vis_debug=False,
             show_log_when_done=False,
@@ -613,6 +834,7 @@ CLASSES = (
     HAMMERPP_OT_check_problems,
     HAMMERPP_OT_load_pointfile,
     HAMMERPP_OT_unload_pointfile,
+    HAMMERPP_OT_copy_compile_log,
     HAMMERPP_OT_show_compile_log,
     HAMMERPP_OT_run_map,
     HAMMERPP_OT_compile_and_play_gmod,
