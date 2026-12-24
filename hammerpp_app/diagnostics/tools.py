@@ -443,8 +443,8 @@ class HAMMERPP_OT_run_map(bpy.types.Operator):
                     steps.append(("vvis", _gmod_cmd("vvis", [*vis_flags, *extra], bsp_target)))
                 if self.run_vrad:
                     rad_flags = (
-                        ["-both", "-fast"] if self.preset == "FAST"
-                        else (["-both", "-final", "-staticproplighting", "-textureshadows"] if self.preset == "FINAL_HDR" else ["-both"])
+                        ["-ldr", "-fast"] if self.preset == "FAST"
+                        else (["-both", "-final", "-staticproplighting", "-textureshadows"] if self.preset == "FINAL_HDR" else ["-ldr"])
                     )
                     steps.append(("vrad", _gmod_cmd("vrad", [*rad_flags, *extra], bsp_target)))
         else:
