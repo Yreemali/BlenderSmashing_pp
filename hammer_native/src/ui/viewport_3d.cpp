@@ -1,6 +1,7 @@
 #include "ui/viewport_3d.hpp"
 
 #include <QCursor>
+#include <QGuiApplication>
 #include <QKeyEvent>
 #include <QMouseEvent>
 #include <QPainter>
@@ -228,14 +229,26 @@ void Viewport3D::paintGL() {
 }
 
 void Viewport3D::set_mouselook(bool active) {
+  const bool is_wayland = QGuiApplication::platformName().contains("wayland", Qt::CaseInsensitive);
   if (active) {
     saved_cursor_global_ = QCursor::pos();
     setCursor(Qt::BlankCursor);
-    ignore_warp_ = true;
-    QCursor::setPos(mapToGlobal(rect().center()));
+    has_last_look_ = false;
+    pending_warp_ = false;
+    if (!is_wayland) {
+      QPoint center = rect().center();
+      warp_target_global_ = center;
+      last_look_pos_ = center;
+      pending_warp_ = true;
+      QCursor::setPos(mapToGlobal(center));
+    }
   } else {
+    has_last_look_ = false;
+    pending_warp_ = false;
     unsetCursor();
-    QCursor::setPos(saved_cursor_global_);
+    if (!is_wayland) {
+      QCursor::setPos(saved_cursor_global_);
+    }
   }
   update();
 }
@@ -430,21 +443,42 @@ void Viewport3D::mouseMoveEvent(QMouseEvent *ev) {
     return;
   }
 
-  if (ignore_warp_) {
-    ignore_warp_ = false;
+  // Bulletproof widget-local relative-delta mouselook (works identically on Wayland, XWayland, X11 & Windows!)
+  QPoint cur = ev->position().toPoint();
+  if (pending_warp_) {
+    pending_warp_ = false;
+    last_look_pos_ = cur;
+    has_last_look_ = true;
     return;
   }
-  QPoint center = rect().center();
-  QPoint delta = ev->pos() - center;
+  if (!has_last_look_) {
+    last_look_pos_ = cur;
+    has_last_look_ = true;
+    return;
+  }
+
+  QPoint delta = cur - last_look_pos_;
+  last_look_pos_ = cur;
   if (delta.x() == 0 && delta.y() == 0) return;
+  if (std::abs(delta.x()) > 160 || std::abs(delta.y()) > 160) return;
+
   if (doc_) {
-    constexpr double kSens = 0.22;
+    constexpr double kSens = 0.18;
     doc_->cam_yaw_deg -= delta.x() * kSens;
     doc_->cam_pitch_deg = std::clamp(doc_->cam_pitch_deg - delta.y() * kSens, -89.0, 89.0);
     emit cameraMoved();
   }
-  ignore_warp_ = true;
-  QCursor::setPos(mapToGlobal(center));
+
+  const bool is_wayland = QGuiApplication::platformName().contains("wayland", Qt::CaseInsensitive);
+  if (!is_wayland) {
+    QPoint center = rect().center();
+    if (std::abs(cur.x() - center.x()) > 120 || std::abs(cur.y() - center.y()) > 120) {
+      warp_target_global_ = center;
+      last_look_pos_ = center;
+      pending_warp_ = true;
+      QCursor::setPos(mapToGlobal(center));
+    }
+  }
   update();
 }
 

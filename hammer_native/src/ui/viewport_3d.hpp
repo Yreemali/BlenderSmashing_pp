@@ -61,7 +61,10 @@ class Viewport3D : public QOpenGLWidget, protected QOpenGLFunctions_3_3_Core {
 
   bool mmb_look_ = false;
   bool z_toggle_look_ = false;
-  bool ignore_warp_ = false;
+  bool has_last_look_ = false;
+  bool pending_warp_ = false;
+  QPoint last_look_pos_{};
+  QPoint warp_target_global_{};
   QPoint saved_cursor_global_{};
   QSet<int> held_keys_;
   QTimer *fly_timer_ = nullptr;
