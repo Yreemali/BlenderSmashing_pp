@@ -467,11 +467,15 @@ int main(int argc, char **argv) {
 
   // Serialize entity lump text and collect point entity origins for leak check
   std::ostringstream ent_lump;
-  auto emit_entity_kv = [&](const VmfBlock &blk) {
+  auto emit_entity_kv = [&](const VmfBlock &blk, const std::string &override_cls = "") {
     ent_lump << "{\n";
     for (const auto &p : blk.properties) {
       if (p.key == "id") continue;
-      ent_lump << '"' << p.key << "\" \"" << p.value << "\"\n";
+      if (p.key == "classname" && !override_cls.empty()) {
+        ent_lump << "\"classname\" \"" << override_cls << "\"\n";
+      } else {
+        ent_lump << '"' << p.key << "\" \"" << p.value << "\"\n";
+      }
     }
     if (const auto *conns = blk.find_child("connections")) {
       for (const auto &cp : conns->properties) {
@@ -487,7 +491,6 @@ int main(int argc, char **argv) {
 
   std::vector<Vec3> entity_origins;
   for (const auto *ent : doc.find_blocks("entity")) {
-    emit_entity_kv(*ent);
     if (auto orig = ent->get_property("origin")) {
       Vec3 p;
       std::istringstream iss(*orig);
@@ -500,17 +503,37 @@ int main(int argc, char **argv) {
       ecls = *cls_p;
       std::transform(ecls.begin(), ecls.end(), ecls.begin(), ::tolower);
     }
+    auto ent_solids = ent->find_children("solid");
     bool ent_renders = (ecls.rfind("trigger_", 0) != 0 &&
                         ecls.find("areaportal") == std::string::npos &&
                         ecls.find("occluder") == std::string::npos &&
                         ecls.find("viscluster") == std::string::npos &&
                         ecls.find("clip") == std::string::npos);
-    for (const auto *sblk : ent->find_children("solid")) {
+    for (const auto *sblk : ent_solids) {
       BrushSolid solid;
       if (BrushSolid::from_vmf(*sblk, solid)) {
         add_brush(solid, ent_renders);
       }
     }
+
+    // Valve VBSP standard: compile-time brush entities (func_detail, func_viscluster, etc.)
+    // are merged into world geometry and MUST NOT be written to LUMP_ENTITIES (otherwise GMod spawns ERRORs!).
+    if (ecls == "func_detail" || ecls == "func_viscluster" || ecls == "func_instance" ||
+        ecls == "func_areaportal" || ecls == "func_occluder") {
+      continue;
+    }
+    // Any other brush entity whose geometry was merged into world without a submodel "*N" would spawn ERROR
+    if (!ent_solids.empty() && !ent->get_property("model")) {
+      continue;
+    }
+    // Convert prop_static to prop_dynamic_override so static props render & collide cleanly in GMod
+    if (ecls == "prop_static") {
+      if (ent->get_property("model")) {
+        emit_entity_kv(*ent, "prop_dynamic_override");
+      }
+      continue;
+    }
+    emit_entity_kv(*ent);
   }
 
   std::filesystem::path in_p(vmf_path);

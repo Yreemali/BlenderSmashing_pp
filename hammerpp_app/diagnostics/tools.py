@@ -491,6 +491,13 @@ class HAMMERPP_OT_run_map(bpy.types.Operator):
         top = layout.row(align=True)
         top.prop(self, "compiler_backend", text="")
         top.prop(self, "expert_mode", text="Expert..." if not self.expert_mode else "Normal...", toggle=True)
+        gmod_ok = _find_gmod_official_compilers() is not None
+        active_lbl = (
+            "Active: Valve GMod 64-bit (vbsp/vvis/vrad.exe)"
+            if (self.compiler_backend in ("AUTO", "GMOD_OFFICIAL") and gmod_ok)
+            else "Active: Built-in Native Linux (source_core vbsp/vvis/vrad)"
+        )
+        layout.label(text=active_lbl, icon="INFO")
 
         if not self.expert_mode:
             # Official Valve Hammer Normal Mode layout

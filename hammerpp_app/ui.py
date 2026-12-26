@@ -929,10 +929,31 @@ class HAMMERPP_OT_grid_larger(bpy.types.Operator):
         return {"FINISHED"}
 
 
+_MAPTOOL_TOOLTIPS = {
+    "SELECT": "Выделение / Selection Tool (Shift+S)\nВыделение, перемещение (G), вращение и масштабирование объектов, брашей и сущностей.",
+    "MAGNIFY": "Лупа / Magnify Tool (Shift+G)\nПриближение и отдаление 2D-видов (ЛКМ — приблизить, ПКМ — отдалить).",
+    "CAMERA": "Камера / Camera Tool (Shift+C)\nНавигация 3D-камеры и управление точками обзора в сцене.",
+    "ENTITY": "Сущность / Entity Tool (Shift+E)\nРазмещение точечных сущностей (info_player_start, light, prop_static и др.) кликом в 3D/2D.",
+    "BLOCK": "Создание браша / Block Tool (Shift+B)\nРисование новых выпуклых брашей (блок, цилиндр, арка, сфера, клин) в 2D и 3D.",
+    "FACE_EDIT": "Текстурирование граней / Face Edit Sheet (Shift+A)\nНанесение материалов, настройка UV-сдвига/масштаба/поворота и работа с Displacements.",
+    "APPLY_TEXTURE": "Применить текущую текстуру / Apply Current Texture\nМгновенно применяет выбранный материал ко всем выделенным брашам.",
+    "DECAL": "Декаль / Decal Tool (Shift+D)\nНанесение инфо-декалей (infodecal) на поверхности брашей.",
+    "OVERLAY": "Оверлей / Overlay Tool (Shift+O)\nРазмещение и растягивание info_overlay на гранях карты.",
+    "CLIP": "Разрезка / Clipping Tool (Shift+X)\nРазрезание выделенных брашей плоскостью (Enter — разрезать, Shift+X — переключить сторону).",
+    "VERTEX": "Редактирование вершин / Vertex Tool (Shift+V)\nПеремещение вершин и рёбер брашей для создания нестандартной геометрии.",
+    "PHYSICS": "Физика / Physics Simulation Tool\nСимуляция падения и укладки пропов в 3D-вьюпорте (Hammer++).",
+}
+
+
 class HAMMERPP_OT_set_tool(bpy.types.Operator):
     bl_idname = "hammerpp.set_tool"
-    bl_label = "Set MapTool"
+    bl_label = "Hammer++ MapTool"
     tool: bpy.props.StringProperty(default="SELECT")
+
+    @classmethod
+    def description(cls, context, properties):
+        t = getattr(properties, "tool", "SELECT") if properties else "SELECT"
+        return _MAPTOOL_TOOLTIPS.get(t, f"Выбрать инструмент Hammer++: {t}")
 
     def execute(self, context):
         context.scene.hammerpp.active_tool = self.tool
