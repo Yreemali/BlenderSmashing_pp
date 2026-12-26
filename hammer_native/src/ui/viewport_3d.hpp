@@ -26,6 +26,7 @@ class Viewport3D : public QOpenGLWidget, protected QOpenGLFunctions_3_3_Core {
  signals:
   void documentChanged();
   void selectionChanged();
+  void faceSelectionChanged();
   void cameraMoved();
   void statusMessage(const QString &msg);
   void contextMenuRequested(const QPoint &global_pos);
@@ -67,12 +68,14 @@ class Viewport3D : public QOpenGLWidget, protected QOpenGLFunctions_3_3_Core {
   QElapsedTimer frame_timer_;
   float fps_ = 60.0f;
 
-  // Interactive 3D Gizmo drag state
+  // Interactive 3D Gizmo & Displacement Sculpt drag state
   int hovered_gizmo_axis_ = -1;
   int dragging_gizmo_axis_ = -1;
   source_core::Vec3 gizmo_origin_{};
   double gizmo_last_snapped_ = 0.0;
   double gizmo_total_delta_ = 0.0;
+  bool sculpting_lmb_ = false;
+  bool sculpting_rmb_ = false;
 };
 
 }  // namespace hammer

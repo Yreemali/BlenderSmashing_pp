@@ -271,6 +271,30 @@ void Viewport3D::mousePressEvent(QMouseEvent *ev) {
     return;
   }
   if (ev->button() == Qt::RightButton && !mmb_look_ && !z_toggle_look_) {
+    if (doc_ && doc_->active_tool == ToolMode::TextureApply) {
+      Vec3 ro, rd;
+      screen_ray(ev->position(), ro, rd);
+      PickHit hit = doc_->pick_ray(ro, rd);
+      if (doc_->disp_brush_mode != DispBrushMode::None && hit.hit) {
+        doc_->push_undo("Sculpt Displacement");
+        sculpting_rmb_ = true;
+        doc_->has_disp_cursor = true;
+        doc_->disp_cursor_pos = hit.hit_point;
+        doc_->disp_cursor_normal = hit.hit_normal;
+        doc_->sculpt_displacement_at(hit.hit_point, doc_->disp_brush_radius,
+                                     doc_->disp_brush_strength * 0.4, false, false,
+                                     doc_->disp_brush_mode == DispBrushMode::PaintAlpha);
+        emit documentChanged();
+        return;
+      }
+      if (hit.hit && hit.solid_index >= 0) {
+        // Classic Hammer++ Shift+A muscle memory: RMB instantly paints texture on clicked face!
+        doc_->apply_material_to_face(hit.solid_index, hit.side_index, doc_->current_material);
+        emit documentChanged();
+        emit statusMessage(QString("Applied %1").arg(QString::fromStdString(doc_->current_material)));
+        return;
+      }
+    }
     emit contextMenuRequested(ev->globalPosition().toPoint());
     return;
   }
@@ -295,15 +319,38 @@ void Viewport3D::mousePressEvent(QMouseEvent *ev) {
     Vec3 ro, rd;
     screen_ray(ev->position(), ro, rd);
     PickHit hit = doc_->pick_ray(ro, rd);
-    if (doc_->active_tool == ToolMode::TextureApply && hit.hit && hit.solid_index >= 0) {
-      if (ev->modifiers() & Qt::AltModifier) {
-        doc_->current_material =
-            doc_->solids[static_cast<size_t>(hit.solid_index)].brush.sides[static_cast<size_t>(hit.side_index)].material;
-        emit statusMessage(QString("Picked material: %1").arg(QString::fromStdString(doc_->current_material)));
-      } else {
-        doc_->apply_material_to_face(hit.solid_index, hit.side_index, doc_->current_material);
+    if (doc_->active_tool == ToolMode::TextureApply) {
+      if (doc_->disp_brush_mode != DispBrushMode::None && hit.hit) {
+        doc_->push_undo("Sculpt Displacement");
+        sculpting_lmb_ = true;
+        doc_->has_disp_cursor = true;
+        doc_->disp_cursor_pos = hit.hit_point;
+        doc_->disp_cursor_normal = hit.hit_normal;
+        bool smooth = (ev->modifiers() & Qt::ShiftModifier) != 0;
+        doc_->sculpt_displacement_at(hit.hit_point, doc_->disp_brush_radius,
+                                     doc_->disp_brush_strength * 0.4, true, smooth,
+                                     doc_->disp_brush_mode == DispBrushMode::PaintAlpha);
         emit documentChanged();
+        return;
       }
+      if (hit.hit && hit.solid_index >= 0) {
+        bool add = (ev->modifiers() & Qt::ControlModifier) != 0;
+        doc_->select_face(hit.solid_index, hit.side_index, add);
+        emit faceSelectionChanged();
+        update();
+      }
+      return;
+    }
+    if (doc_->active_tool == ToolMode::Decal && hit.hit && hit.solid_index >= 0) {
+      doc_->create_decal_at(hit.hit_point + hit.hit_normal * 0.5, doc_->current_material);
+      emit documentChanged();
+      emit statusMessage("Placed infodecal");
+      return;
+    }
+    if (doc_->active_tool == ToolMode::Overlay && hit.hit && hit.solid_index >= 0) {
+      doc_->create_overlay_at(hit.hit_point + hit.hit_normal * 0.5, hit.hit_normal, doc_->current_material);
+      emit documentChanged();
+      emit statusMessage("Placed info_overlay");
       return;
     }
     if (doc_->active_tool == ToolMode::Entity && hit.hit) {
@@ -352,6 +399,28 @@ void Viewport3D::mouseMoveEvent(QMouseEvent *ev) {
   }
 
   if (!mmb_look_ && !z_toggle_look_) {
+    // Live 3D Displacement Sculpt Brush hover & drag!
+    if (doc_ && doc_->active_tool == ToolMode::TextureApply &&
+        doc_->disp_brush_mode != DispBrushMode::None) {
+      Vec3 ro, rd;
+      screen_ray(ev->position(), ro, rd);
+      PickHit hit = doc_->pick_ray(ro, rd);
+      doc_->has_disp_cursor = hit.hit;
+      if (hit.hit) {
+        doc_->disp_cursor_pos = hit.hit_point;
+        doc_->disp_cursor_normal = hit.hit_normal;
+        if (sculpting_lmb_ || sculpting_rmb_) {
+          bool smooth = (ev->modifiers() & Qt::ShiftModifier) != 0;
+          doc_->sculpt_displacement_at(hit.hit_point, doc_->disp_brush_radius,
+                                       doc_->disp_brush_strength * 0.25, sculpting_lmb_, smooth,
+                                       doc_->disp_brush_mode == DispBrushMode::PaintAlpha);
+          emit documentChanged();
+        }
+      }
+      update();
+      return;
+    }
+
     int h = hit_test_gizmo(ev->position());
     if (h != hovered_gizmo_axis_) {
       hovered_gizmo_axis_ = h;
@@ -380,10 +449,16 @@ void Viewport3D::mouseMoveEvent(QMouseEvent *ev) {
 }
 
 void Viewport3D::mouseReleaseEvent(QMouseEvent *ev) {
-  if (ev->button() == Qt::LeftButton && dragging_gizmo_axis_ >= 0) {
-    dragging_gizmo_axis_ = -1;
-    update();
-    return;
+  if (ev->button() == Qt::LeftButton) {
+    sculpting_lmb_ = false;
+    if (dragging_gizmo_axis_ >= 0) {
+      dragging_gizmo_axis_ = -1;
+      update();
+      return;
+    }
+  }
+  if (ev->button() == Qt::RightButton) {
+    sculpting_rmb_ = false;
   }
   if (ev->button() == Qt::MiddleButton && mmb_look_) {
     mmb_look_ = false;

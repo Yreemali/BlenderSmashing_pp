@@ -76,6 +76,12 @@ MainWindow::MainWindow(const std::string &initial_vmf, QWidget *parent) : QMainW
   wire_vp(view_top_);
   wire_vp(view_front_);
   wire_vp(view_side_);
+  connect(view_3d_, &Viewport3D::faceSelectionChanged, this, [this]() {
+    mat_edit_->setText(QString::fromStdString(doc_.current_material));
+    update_texture_preview();
+    if (face_edit_dlg_) face_edit_dlg_->refresh_from_selection();
+    refresh_all_views();
+  });
 
   auto wire_coords = [this](Viewport2D *vp) {
     connect(vp, &Viewport2D::cursorWorldMoved, this, [this](double u, double v) {
@@ -394,6 +400,8 @@ void MainWindow::setup_menus() {
   m_edit->addAction("Вырезать / Cut", QKeySequence::Cut, this, [this]() { doc_.cut_selection(); refresh_all_views(); });
   m_edit->addAction("Копировать / Copy", QKeySequence::Copy, this, [this]() { doc_.copy_selection(); });
   m_edit->addAction("Вставить / Paste", QKeySequence::Paste, this, [this]() { doc_.paste_clipboard(); refresh_all_views(); });
+  m_edit->addAction("Специальная вставка / Paste Special...", QKeySequence("Ctrl+Shift+V"), this,
+                    &MainWindow::open_paste_special_dialog);
   m_edit->addAction("Дублировать / Duplicate", QKeySequence("Ctrl+D"), this, [this]() {
     doc_.duplicate_selection({doc_.grid_size, doc_.grid_size, 0});
     refresh_all_views();
@@ -489,6 +497,8 @@ void MainWindow::setup_menus() {
       view_side_->frame_bounds(bb);
     }
   });
+  m_view->addAction("Перейти к координатам / Go to Coordinates...", QKeySequence("Ctrl+Shift+G"), this,
+                    &MainWindow::open_goto_coords_dialog);
   m_view->addSeparator();
   m_view->addAction("Скрыть выделенное / QuickHide (H)", QKeySequence(Qt::Key_H), this, [this]() {
     doc_.hide_selection(); refresh_all_views();
@@ -704,9 +714,34 @@ void MainWindow::set_active_tool(ToolMode mode) {
   doc_.active_tool = mode;
   doc_.has_block_preview = false;
   if (mode != ToolMode::Clip) doc_.has_clip_preview = false;
+  if (mode != ToolMode::TextureApply) {
+    doc_.disp_brush_mode = DispBrushMode::None;
+    doc_.has_disp_cursor = false;
+    if (face_edit_dlg_ && face_edit_dlg_->isVisible()) face_edit_dlg_->hide();
+  } else {
+    if (!face_edit_dlg_) {
+      face_edit_dlg_ = new FaceEditDialog(&doc_, this);
+      connect(face_edit_dlg_, &FaceEditDialog::documentChanged, this, [this]() {
+        refresh_visgroups_trees();
+        refresh_all_views();
+      });
+      connect(face_edit_dlg_, &FaceEditDialog::dialogClosed, this, [this]() {
+        doc_.active_tool = ToolMode::Select;
+        doc_.mark_selection_dirty();
+        refresh_all_views();
+      });
+    }
+    face_edit_dlg_->refresh_from_selection();
+    face_edit_dlg_->show();
+    face_edit_dlg_->raise();
+  }
+  if (mode == ToolMode::Vertex) {
+    doc_.rebuild_vertex_handles();
+  }
   if (obj_bar_stack_) {
     obj_bar_stack_->setCurrentIndex(mode == ToolMode::Entity ? 1 : 0);
   }
+  doc_.mark_selection_dirty();
   refresh_all_views();
 }
 
@@ -816,6 +851,32 @@ void MainWindow::open_hollow_dialog() {
     statusBar()->showMessage(QString("Make Hollow: создано %1 стен").arg(n), 3500);
     refresh_visgroups_trees();
     refresh_all_views();
+  }
+}
+
+void MainWindow::open_paste_special_dialog() {
+  if (!doc_.has_clipboard()) doc_.copy_selection();
+  if (!doc_.has_clipboard()) return;
+  PasteSpecialDialog dlg(&doc_, this);
+  connect(&dlg, &PasteSpecialDialog::documentChanged, this, [this]() {
+    refresh_visgroups_trees();
+    refresh_all_views();
+  });
+  dlg.exec();
+}
+
+void MainWindow::open_goto_coords_dialog() {
+  bool ok = false;
+  QString txt = QInputDialog::getText(this, "Go to Coordinates (Ctrl+Shift+G)",
+                                      "Координаты (X Y Z):", QLineEdit::Normal, "0 0 64", &ok);
+  if (!ok || txt.trimmed().isEmpty()) return;
+  QStringList parts = txt.trimmed().split(' ', Qt::SkipEmptyParts);
+  if (parts.size() >= 3) {
+    source_core::Vec3 pt{parts[0].toDouble(), parts[1].toDouble(), parts[2].toDouble()};
+    view_3d_->focus_on(pt);
+    view_top_->center_on(pt);
+    view_front_->center_on(pt);
+    view_side_->center_on(pt);
   }
 }
 

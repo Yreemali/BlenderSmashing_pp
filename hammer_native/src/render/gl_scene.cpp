@@ -437,12 +437,16 @@ void GlSceneRenderer::sync_document(const MapDocument &doc) {
   std::vector<GlVertex> diag_verts;
 
   // 1. Brush solids + Displacements
-  for (const auto &s : doc.solids) {
+  const bool face_edit_mode = (doc.active_tool == ToolMode::TextureApply);
+  for (size_t si = 0; si < doc.solids.size(); ++si) {
+    const auto &s = doc.solids[si];
     if (!doc.is_solid_visible(s)) continue;
-    float sel_a = s.selected ? 2.0f : 1.0f;
     for (size_t fi = 0; fi < s.brush.sides.size(); ++fi) {
       const auto &sd = s.brush.sides[fi];
       if (sd.winding.size() < 3) continue;
+      bool face_sel = face_edit_mode ? doc.is_face_selected(static_cast<int>(si), static_cast<int>(fi))
+                                     : s.selected;
+      float sel_a = face_sel ? 2.0f : 1.0f;
       std::string mkey = lower_str(sd.material);
       auto &te = resolve_texture(doc, mkey);
       auto &dst = by_mat[mkey];
@@ -462,14 +466,29 @@ void GlSceneRenderer::sync_document(const MapDocument &doc) {
               const Vec3 &p01 = grid[static_cast<size_t>((r + 1) * side + c)];
               Vec3 n = (p10 - p00).cross(p11 - p00).normalized();
               if (n.dot(sd.plane.normal) < 0.0) n = n * -1.0;
-              auto emit_v = [&](const Vec3 &pt) {
+              auto emit_v = [&](const Vec3 &pt, size_t gi) {
                 Vec2 uv = sd.uv.compute_uv(pt, te.width, te.height);
+                // Show subtle green tint on painted displacement alpha so Paint Alpha is clearly visible!
+                float alpha_f = (gi < dit->second.alphas.size())
+                                    ? static_cast<float>(dit->second.alphas[gi] / 255.0)
+                                    : 0.0f;
+                float vr = 1.0f - alpha_f * 0.28f;
+                float vg = 1.0f;
+                float vb = 1.0f - alpha_f * 0.35f;
                 dst.push_back({static_cast<float>(pt.x), static_cast<float>(pt.y), static_cast<float>(pt.z),
                                static_cast<float>(n.x), static_cast<float>(n.y), static_cast<float>(n.z),
-                               static_cast<float>(uv.x), static_cast<float>(uv.y), 1, 1, 1, sel_a});
+                               static_cast<float>(uv.x), static_cast<float>(uv.y), vr, vg, vb, sel_a});
               };
-              emit_v(p00); emit_v(p10); emit_v(p11);
-              emit_v(p00); emit_v(p11); emit_v(p01);
+              size_t i00 = static_cast<size_t>(r * side + c);
+              size_t i10 = i00 + 1;
+              size_t i01 = i00 + static_cast<size_t>(side);
+              size_t i11 = i01 + 1;
+              emit_v(p00, i00); emit_v(p10, i10); emit_v(p11, i11);
+              emit_v(p00, i00); emit_v(p11, i11); emit_v(p01, i01);
+              if (face_sel) {
+                push_line(wire_verts, p00, p10, 1.0f, 0.92f, 0.25f);
+                push_line(wire_verts, p00, p01, 1.0f, 0.92f, 0.25f);
+              }
             }
           }
           continue;
@@ -486,7 +505,7 @@ void GlSceneRenderer::sync_document(const MapDocument &doc) {
                          static_cast<float>(uv.x), static_cast<float>(uv.y), 1, 1, 1, sel_a});
         }
       }
-      if (s.selected) {
+      if (face_sel) {
         for (size_t k = 0; k < sd.winding.size(); ++k) {
           push_line(wire_verts, sd.winding.pts[k], sd.winding.pts[(k + 1) % sd.winding.size()],
                     1.0f, 0.92f, 0.20f, 1.0f);
@@ -906,6 +925,63 @@ void GlSceneRenderer::render(const MapDocument &doc, const float mvp[16], const 
       double g_scale = std::clamp(dist * 0.16, 28.0, 240.0);
       render_gizmo(cen, g_scale, mvp, hovered_gizmo_axis);
     }
+  }
+
+  // Stage 2: 3D Vertex Tool handles & 3D Displacement Sculpt Brush cursor!
+  if (doc.active_tool == ToolMode::Vertex && !doc.vertex_handles.empty()) {
+    std::vector<GlVertex> vlines;
+    for (const auto &vh : doc.vertex_handles) {
+      float r = vh.selected ? 1.0f : (vh.is_edge_mid ? 1.0f : 1.0f);
+      float g = vh.selected ? 0.18f : (vh.is_edge_mid ? 0.92f : 1.0f);
+      float b = vh.selected ? 0.15f : (vh.is_edge_mid ? 0.20f : 1.0f);
+      double sz = vh.is_edge_mid ? 3.5 : 5.0;
+      push_box_wire(vlines, {{vh.pos.x - sz, vh.pos.y - sz, vh.pos.z - sz},
+                             {vh.pos.x + sz, vh.pos.y + sz, vh.pos.z + sz}}, r, g, b, 1.0f);
+    }
+    gl_->glDisable(GL_DEPTH_TEST);
+    gl_->glUseProgram(line_prog_);
+    gl_->glUniformMatrix4fv(gl_->glGetUniformLocation(line_prog_, "uMVP"), 1, GL_FALSE, mvp);
+    gl_->glLineWidth(2.0f);
+    gl_->glBindVertexArray(dyn_vao_);
+    gl_->glBindBuffer(GL_ARRAY_BUFFER, dyn_vbo_);
+    gl_->glBufferData(GL_ARRAY_BUFFER, static_cast<GLsizeiptr>(vlines.size() * sizeof(GlVertex)),
+                      vlines.data(), GL_STREAM_DRAW);
+    gl_->glDrawArrays(GL_LINES, 0, static_cast<GLsizei>(vlines.size()));
+    gl_->glLineWidth(1.0f);
+    gl_->glEnable(GL_DEPTH_TEST);
+  }
+
+  if (doc.active_tool == ToolMode::TextureApply && doc.disp_brush_mode != DispBrushMode::None &&
+      doc.has_disp_cursor) {
+    Vec3 n = doc.disp_cursor_normal.normalized();
+    Vec3 u = n.cross(std::abs(n.z) < 0.9 ? Vec3{0, 0, 1} : Vec3{1, 0, 0}).normalized();
+    Vec3 v = n.cross(u).normalized();
+    std::vector<GlVertex> ring;
+    constexpr int kSegs = 28;
+    float cr = (doc.disp_brush_mode == DispBrushMode::PaintAlpha) ? 0.25f : 0.25f;
+    float cg = (doc.disp_brush_mode == DispBrushMode::PaintAlpha) ? 0.85f : 1.0f;
+    float cb = (doc.disp_brush_mode == DispBrushMode::PaintAlpha) ? 1.0f : 0.35f;
+    for (int i = 0; i < kSegs; ++i) {
+      double a0 = 2.0 * 3.14159265 * i / kSegs;
+      double a1 = 2.0 * 3.14159265 * ((i + 1) % kSegs) / kSegs;
+      Vec3 p0 = doc.disp_cursor_pos + u * (doc.disp_brush_radius * std::cos(a0)) +
+                v * (doc.disp_brush_radius * std::sin(a0)) + n * 2.0;
+      Vec3 p1 = doc.disp_cursor_pos + u * (doc.disp_brush_radius * std::cos(a1)) +
+                v * (doc.disp_brush_radius * std::sin(a1)) + n * 2.0;
+      push_line(ring, p0, p1, cr, cg, cb);
+    }
+    push_line(ring, doc.disp_cursor_pos, doc.disp_cursor_pos + n * 36.0, 1.0f, 0.95f, 0.25f);
+    gl_->glDisable(GL_DEPTH_TEST);
+    gl_->glUseProgram(line_prog_);
+    gl_->glUniformMatrix4fv(gl_->glGetUniformLocation(line_prog_, "uMVP"), 1, GL_FALSE, mvp);
+    gl_->glLineWidth(2.2f);
+    gl_->glBindVertexArray(dyn_vao_);
+    gl_->glBindBuffer(GL_ARRAY_BUFFER, dyn_vbo_);
+    gl_->glBufferData(GL_ARRAY_BUFFER, static_cast<GLsizeiptr>(ring.size() * sizeof(GlVertex)),
+                      ring.data(), GL_STREAM_DRAW);
+    gl_->glDrawArrays(GL_LINES, 0, static_cast<GLsizei>(ring.size()));
+    gl_->glLineWidth(1.0f);
+    gl_->glEnable(GL_DEPTH_TEST);
   }
   gl_->glBindVertexArray(0);
 }

@@ -48,6 +48,29 @@ enum class ClipKeepMode {
   KeepBoth = 2,
 };
 
+enum class DispBrushMode {
+  None = 0,
+  PaintGeo = 1,
+  PaintAlpha = 2,
+};
+
+struct FaceRef {
+  int solid_index = -1;
+  int side_index = -1;
+  bool operator==(const FaceRef &o) const {
+    return solid_index == o.solid_index && side_index == o.side_index;
+  }
+};
+
+struct VertexHandle {
+  int solid_index = -1;
+  source_core::Vec3 pos{};
+  bool is_edge_mid = false;
+  source_core::Vec3 edge_a{};
+  source_core::Vec3 edge_b{};
+  bool selected = false;
+};
+
 struct UserVisGroup {
   int id = 1;
   std::string name;
@@ -120,11 +143,42 @@ class MapDocument {
   bool undo();
   bool redo();
 
-  // Clipboard (Ctrl+C / Ctrl+X / Ctrl+V)
+  // Clipboard (Ctrl+C / Ctrl+X / Ctrl+V / Ctrl+Shift+V)
   void copy_selection();
   void cut_selection();
   void paste_clipboard();
+  void paste_special(int copies, const source_core::Vec3 &move_step,
+                     const source_core::Vec3 &rot_step_deg);
   bool has_clipboard() const { return !clip_solids_.empty() || !clip_entities_.empty(); }
+
+  // Face selection & Face Edit Sheet (Shift+A)
+  void clear_face_selection();
+  void select_face(int solid_index, int side_index, bool add);
+  bool is_face_selected(int solid_index, int side_index) const;
+  source_core::BrushSide *primary_selected_face();
+  void apply_face_uv(double scale_u, double scale_v, double shift_u, double shift_v,
+                     double rotation, int lightmap_scale, int smoothing_groups);
+  void justify_selected_faces(source_core::TextureJustify mode, int tex_w = 512, int tex_h = 512);
+  void align_selected_faces(bool to_world);
+
+  // Displacement creation & 3D sculpting
+  int create_displacement_on_selected_faces(int power);
+  int destroy_displacement_on_selected_faces();
+  bool sculpt_displacement_at(const source_core::Vec3 &center, double radius, double strength,
+                              bool raise, bool smooth, bool paint_alpha);
+  int noise_selected_displacements(double min_v, double max_v);
+  int subdivide_selected_displacements();
+  int sew_selected_displacements();
+
+  // Vertex manipulation (Shift+V)
+  void rebuild_vertex_handles();
+  void move_selected_vertices(const source_core::Vec3 &delta);
+  int merge_selected_vertices();
+
+  // Decals & Overlays (Shift+D / Shift+O)
+  int create_decal_at(const source_core::Vec3 &pos, const std::string &material);
+  int create_overlay_at(const source_core::Vec3 &pos, const source_core::Vec3 &normal,
+                        const std::string &material);
 
   // VisGroups (Auto + User)
   bool is_solid_visible(const MapSolidItem &s) const;
@@ -240,6 +294,16 @@ class MapDocument {
   bool has_clip_preview = false;
   source_core::Vec3 clip_p0{}, clip_p1{};
   int clip_axis_u = 0, clip_axis_v = 1;
+
+  // Stage 2: Face selection, Displacement sculpt brush, & Vertex Tool handles
+  std::vector<FaceRef> selected_faces;
+  DispBrushMode disp_brush_mode = DispBrushMode::None;
+  double disp_brush_radius = 96.0;
+  double disp_brush_strength = 12.0;
+  bool has_disp_cursor = false;
+  source_core::Vec3 disp_cursor_pos{};
+  source_core::Vec3 disp_cursor_normal{0, 0, 1};
+  std::vector<VertexHandle> vertex_handles;
 
   source_core::AssetManager assets;
   source_core::FgdDatabase fgd;

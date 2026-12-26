@@ -98,6 +98,7 @@ class Viewport2D : public QOpenGLWidget, protected QOpenGLFunctions_3_3_Core {
     CreateClip,
     DragClipHandle0,
     DragClipHandle1,
+    DragVertex,
     MoveCamera,
   };
   DragAction drag_ = DragAction::None;

@@ -323,8 +323,34 @@ void Viewport2D::paintGL() {
     p.setBrush(Qt::NoBrush);
   }
 
+  // Entity classname labels in 2D when zoomed in (classic Hammer!)
+  if (zoom_ >= 0.42) {
+    p.setPen(QColor(210, 218, 232, 200));
+    for (const auto &e : doc_->entities) {
+      if (e.is_brush_entity || !doc_->is_entity_visible(e)) continue;
+      double eu = get_comp(e.origin, au), ev = get_comp(e.origin, av);
+      if (eu < u_min || eu > u_max || ev < v_min || ev > v_max) continue;
+      QPointF sp = world_to_screen(eu, ev);
+      p.drawText(sp + QPointF(8, -6), QString::fromStdString(e.classname));
+    }
+  }
+
+  // Stage 2: Vertex Tool (Shift+V) white corners + yellow edge midpoints + red selected!
+  if (doc_->active_tool == ToolMode::Vertex && !doc_->vertex_handles.empty()) {
+    for (const auto &vh : doc_->vertex_handles) {
+      QPointF sp = world_to_screen(get_comp(vh.pos, au), get_comp(vh.pos, av));
+      p.setPen(QPen(Qt::black, 1));
+      if (vh.selected) p.setBrush(QColor(255, 55, 45));
+      else if (vh.is_edge_mid) p.setBrush(QColor(255, 230, 60));
+      else p.setBrush(Qt::white);
+      double r = vh.is_edge_mid ? 3.5 : 4.5;
+      p.drawRect(QRectF(sp.x() - r, sp.y() - r, r * 2.0, r * 2.0));
+    }
+    p.setBrush(Qt::NoBrush);
+  }
+
   // Selection Bounding Box + Cyclic Hammer Handles (Resize / Rotate / Skew) + Dimensions
-  if (doc_->has_selection()) {
+  if (doc_->has_selection() && doc_->active_tool != ToolMode::Vertex) {
     BBox sb = doc_->selection_bounds();
     if (sb.valid()) {
       double u0 = get_comp(sb.mins, au), u1 = get_comp(sb.maxs, au);
@@ -468,6 +494,46 @@ void Viewport2D::mousePressEvent(QMouseEvent *ev) {
       return;
     }
 
+    if (doc_->active_tool == ToolMode::Vertex) {
+      // Pick closest vertex or edge midpoint handle!
+      int hit_vi = -1;
+      double best_d = 9.0;
+      for (size_t i = 0; i < doc_->vertex_handles.size(); ++i) {
+        const auto &vh = doc_->vertex_handles[i];
+        QPointF sp = world_to_screen(get_comp(vh.pos, axis_u()), get_comp(vh.pos, axis_v()));
+        double d = std::hypot(ev->position().x() - sp.x(), ev->position().y() - sp.y());
+        if (d < best_d) { best_d = d; hit_vi = static_cast<int>(i); }
+      }
+      bool add = (ev->modifiers() & Qt::ControlModifier) != 0;
+      if (hit_vi >= 0) {
+        if (!add && !doc_->vertex_handles[static_cast<size_t>(hit_vi)].selected) {
+          for (auto &vh : doc_->vertex_handles) vh.selected = false;
+        }
+        // Select all overlapping handles at this 2D position (so vertical stacks move together!)
+        Vec3 target = doc_->vertex_handles[static_cast<size_t>(hit_vi)].pos;
+        double tu = get_comp(target, axis_u()), tv = get_comp(target, axis_v());
+        bool target_mid = doc_->vertex_handles[static_cast<size_t>(hit_vi)].is_edge_mid;
+        for (auto &vh : doc_->vertex_handles) {
+          if (vh.is_edge_mid == target_mid &&
+              std::abs(get_comp(vh.pos, axis_u()) - tu) < 1.0 &&
+              std::abs(get_comp(vh.pos, axis_v()) - tv) < 1.0) {
+            vh.selected = add ? !vh.selected : true;
+          }
+        }
+        doc_->push_undo("Move Vertices");
+        drag_ = DragAction::DragVertex;
+        last_snapped_u_ = su;
+        last_snapped_v_ = sv;
+        emit documentChanged();
+        return;
+      }
+      if (!add) {
+        for (auto &vh : doc_->vertex_handles) vh.selected = false;
+        emit documentChanged();
+      }
+      return;
+    }
+
     if (doc_->active_tool == ToolMode::Block) {
       drag_ = DragAction::CreateBlock;
       drag_start_u_ = su; drag_start_v_ = sv;
@@ -606,6 +672,21 @@ void Viewport2D::mouseMoveEvent(QMouseEvent *ev) {
   if (drag_ == DragAction::BoxSelect) {
     moved_during_drag_ = true;
     update();
+    return;
+  }
+
+  if (drag_ == DragAction::DragVertex) {
+    double du = su - last_snapped_u_, dv = sv - last_snapped_v_;
+    if (std::abs(du) > 1e-6 || std::abs(dv) > 1e-6) {
+      moved_during_drag_ = true;
+      Vec3 delta{0, 0, 0};
+      set_comp(delta, axis_u(), du);
+      set_comp(delta, axis_v(), dv);
+      doc_->move_selected_vertices(delta);
+      last_snapped_u_ = su;
+      last_snapped_v_ = sv;
+      emit documentChanged();
+    }
     return;
   }
 
@@ -780,6 +861,15 @@ void Viewport2D::keyPressEvent(QKeyEvent *ev) {
         return;
       }
     }
+  }
+  if (ev->key() == Qt::Key_F && (ev->modifiers() & Qt::ControlModifier) &&
+      doc_ && doc_->active_tool == ToolMode::Vertex) {
+    int m = doc_->merge_selected_vertices();
+    if (m >= 2) {
+      emit statusMessage(QString("Merged %1 vertices").arg(m));
+      emit documentChanged();
+    }
+    return;
   }
   if (ev->key() == Qt::Key_Escape && doc_) {
     doc_->has_block_preview = false;

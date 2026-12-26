@@ -5,10 +5,13 @@
 #include <QComboBox>
 #include <QCheckBox>
 #include <QDialog>
+#include <QDoubleSpinBox>
 #include <QLineEdit>
 #include <QListWidget>
 #include <QPlainTextEdit>
 #include <QProcess>
+#include <QPushButton>
+#include <QSpinBox>
 #include <QTableWidget>
 #include <functional>
 
@@ -75,6 +78,56 @@ class RunMapDialog : public QDialog {
   std::vector<Step> steps_;
   size_t step_idx_ = 0;
   QProcess *proc_ = nullptr;
+};
+
+// Shift+A: Non-Modal Hammer++ Face Edit Sheet (Material UV + Displacement Sculpting!)
+class FaceEditDialog : public QDialog {
+  Q_OBJECT
+ public:
+  FaceEditDialog(MapDocument *doc, QWidget *parent = nullptr);
+  void refresh_from_selection();
+
+ signals:
+  void documentChanged();
+  void dialogClosed();
+
+ protected:
+  void closeEvent(QCloseEvent *ev) override;
+
+ private:
+  void apply_uv_fields();
+  MapDocument *doc_ = nullptr;
+  QLineEdit *mat_edit_ = nullptr;
+  QDoubleSpinBox *scale_x_ = nullptr;
+  QDoubleSpinBox *scale_y_ = nullptr;
+  QDoubleSpinBox *shift_x_ = nullptr;
+  QDoubleSpinBox *shift_y_ = nullptr;
+  QDoubleSpinBox *rot_spin_ = nullptr;
+  QSpinBox *lm_scale_ = nullptr;
+  QSpinBox *smooth_grp_ = nullptr;
+
+  // Displacement controls
+  QComboBox *disp_power_ = nullptr;
+  QPushButton *btn_paint_geo_ = nullptr;
+  QPushButton *btn_paint_alpha_ = nullptr;
+  QDoubleSpinBox *brush_rad_ = nullptr;
+  QDoubleSpinBox *brush_str_ = nullptr;
+};
+
+// Ctrl+Shift+V: Paste Special (copies + move offset + rotation step)
+class PasteSpecialDialog : public QDialog {
+  Q_OBJECT
+ public:
+  PasteSpecialDialog(MapDocument *doc, QWidget *parent = nullptr);
+
+ signals:
+  void documentChanged();
+
+ private:
+  MapDocument *doc_ = nullptr;
+  QSpinBox *copies_spin_ = nullptr;
+  QLineEdit *mx_ = nullptr, *my_ = nullptr, *mz_ = nullptr;
+  QLineEdit *rx_ = nullptr, *ry_ = nullptr, *rz_ = nullptr;
 };
 
 // Ctrl+M: Exact Transform Dialog (Move / Rotate / Scale by exact numbers)

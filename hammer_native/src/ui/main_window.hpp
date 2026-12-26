@@ -15,6 +15,8 @@
 
 namespace hammer {
 
+class FaceEditDialog;
+
 // Clean-room mirror of Valve Hammer's CMainFrame (Hammer++ icon toolbars, compact right sidebar, 4-viewport GPU CAD)
 class MainWindow : public QMainWindow {
   Q_OBJECT
@@ -39,9 +41,12 @@ class MainWindow : public QMainWindow {
   void import_obj_dialog();
   void open_transform_dialog();
   void open_hollow_dialog();
+  void open_paste_special_dialog();
+  void open_goto_coords_dialog();
   void open_command_palette();
 
   MapDocument doc_;
+  FaceEditDialog *face_edit_dlg_ = nullptr;
   Viewport3D *view_3d_ = nullptr;
   Viewport2D *view_top_ = nullptr;
   Viewport2D *view_front_ = nullptr;

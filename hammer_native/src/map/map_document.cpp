@@ -1384,6 +1384,543 @@ PickHit MapDocument::pick_2d(double u, double v, int ax_u, int ax_v, double tol)
   return best;
 }
 
+void MapDocument::paste_special(int copies, const Vec3 &move_step, const Vec3 &rot_step_deg) {
+  if (!has_clipboard() || copies <= 0) return;
+  push_undo("Paste Special");
+  clear_selection();
+  copies = std::clamp(copies, 1, 128);
+  BBox base_bb;
+  for (const auto &s : clip_solids_) {
+    auto b = s.bounds();
+    if (b.valid()) { base_bb.expand(b.mins); base_bb.expand(b.maxs); }
+  }
+  for (const auto &e : clip_entities_) base_bb.expand(e.origin);
+  Vec3 pivot = base_bb.valid() ? base_bb.center() : Vec3{0, 0, 0};
+
+  std::vector<size_t> all_new_s;
+  std::vector<size_t> all_new_e;
+  for (int c = 1; c <= copies; ++c) {
+    clear_selection();
+    for (auto s : clip_solids_) {
+      s.id = next_id++;
+      s.brush.id = s.id;
+      for (auto &sd : s.brush.sides) sd.id = next_id++;
+      s.selected = true;
+      all_new_s.push_back(solids.size());
+      solids.push_back(std::move(s));
+    }
+    for (auto e : clip_entities_) {
+      e.id = next_id++;
+      e.selected = true;
+      all_new_e.push_back(entities.size());
+      entities.push_back(std::move(e));
+    }
+    if (std::abs(rot_step_deg.x) > 1e-4) rotate_selection(0, rot_step_deg.x * c, pivot);
+    if (std::abs(rot_step_deg.y) > 1e-4) rotate_selection(1, rot_step_deg.y * c, pivot);
+    if (std::abs(rot_step_deg.z) > 1e-4) rotate_selection(2, rot_step_deg.z * c, pivot);
+    translate_selection(move_step * static_cast<double>(c), texture_lock);
+  }
+  clear_selection();
+  for (size_t idx : all_new_s) solids[idx].selected = true;
+  for (size_t idx : all_new_e) entities[idx].selected = true;
+  mark_geometry_dirty();
+  mark_selection_dirty();
+}
+
+void MapDocument::clear_face_selection() {
+  selected_faces.clear();
+  mark_selection_dirty();
+}
+
+void MapDocument::select_face(int solid_index, int side_index, bool add) {
+  if (solid_index < 0 || static_cast<size_t>(solid_index) >= solids.size()) return;
+  if (side_index < 0 || static_cast<size_t>(side_index) >= solids[static_cast<size_t>(solid_index)].brush.sides.size()) return;
+  FaceRef fr{solid_index, side_index};
+  if (!add) {
+    selected_faces.clear();
+    selected_faces.push_back(fr);
+  } else {
+    auto it = std::find(selected_faces.begin(), selected_faces.end(), fr);
+    if (it != selected_faces.end()) selected_faces.erase(it);
+    else selected_faces.push_back(fr);
+  }
+  current_material = solids[static_cast<size_t>(solid_index)].brush.sides[static_cast<size_t>(side_index)].material;
+  mark_selection_dirty();
+}
+
+bool MapDocument::is_face_selected(int solid_index, int side_index) const {
+  FaceRef fr{solid_index, side_index};
+  return std::find(selected_faces.begin(), selected_faces.end(), fr) != selected_faces.end();
+}
+
+BrushSide *MapDocument::primary_selected_face() {
+  if (selected_faces.empty()) return nullptr;
+  const auto &fr = selected_faces.back();
+  if (fr.solid_index < 0 || static_cast<size_t>(fr.solid_index) >= solids.size()) return nullptr;
+  auto &sides = solids[static_cast<size_t>(fr.solid_index)].brush.sides;
+  if (fr.side_index < 0 || static_cast<size_t>(fr.side_index) >= sides.size()) return nullptr;
+  return &sides[static_cast<size_t>(fr.side_index)];
+}
+
+void MapDocument::apply_face_uv(double scale_u, double scale_v, double shift_u, double shift_v,
+                                double rotation, int lightmap_scale, int smoothing_groups) {
+  if (selected_faces.empty()) return;
+  push_undo("Edit Face UV");
+  for (const auto &fr : selected_faces) {
+    if (fr.solid_index < 0 || static_cast<size_t>(fr.solid_index) >= solids.size()) continue;
+    auto &sides = solids[static_cast<size_t>(fr.solid_index)].brush.sides;
+    if (fr.side_index < 0 || static_cast<size_t>(fr.side_index) >= sides.size()) continue;
+    auto &sd = sides[static_cast<size_t>(fr.side_index)];
+    sd.uv.uaxis.scale = (std::abs(scale_u) < 1e-4) ? 0.25 : scale_u;
+    sd.uv.vaxis.scale = (std::abs(scale_v) < 1e-4) ? 0.25 : scale_v;
+    sd.uv.uaxis.offset = shift_u;
+    sd.uv.vaxis.offset = shift_v;
+    if (std::abs(rotation - sd.uv.rotation) > 1e-3) {
+      sd.uv.apply_rotation(sd.plane.normal, rotation - sd.uv.rotation);
+    }
+    sd.uv.lightmap_scale = std::clamp(lightmap_scale, 2, 128);
+    sd.uv.smoothing_groups = smoothing_groups;
+  }
+  mark_geometry_dirty();
+}
+
+void MapDocument::justify_selected_faces(TextureJustify mode, int tex_w, int tex_h) {
+  if (selected_faces.empty()) return;
+  push_undo("Justify Texture");
+  for (const auto &fr : selected_faces) {
+    if (fr.solid_index < 0 || static_cast<size_t>(fr.solid_index) >= solids.size()) continue;
+    auto &sides = solids[static_cast<size_t>(fr.solid_index)].brush.sides;
+    if (fr.side_index < 0 || static_cast<size_t>(fr.side_index) >= sides.size()) continue;
+    auto &sd = sides[static_cast<size_t>(fr.side_index)];
+    sd.uv.justify(sd.winding.pts, tex_w, tex_h, mode);
+  }
+  mark_geometry_dirty();
+}
+
+void MapDocument::align_selected_faces(bool to_world) {
+  if (selected_faces.empty()) return;
+  push_undo("Align Texture");
+  for (const auto &fr : selected_faces) {
+    if (fr.solid_index < 0 || static_cast<size_t>(fr.solid_index) >= solids.size()) continue;
+    auto &sides = solids[static_cast<size_t>(fr.solid_index)].brush.sides;
+    if (fr.side_index < 0 || static_cast<size_t>(fr.side_index) >= sides.size()) continue;
+    auto &sd = sides[static_cast<size_t>(fr.side_index)];
+    if (to_world) sd.uv.align_to_world(sd.plane.normal);
+    else sd.uv.align_to_face(sd.plane.normal);
+  }
+  mark_geometry_dirty();
+}
+
+int MapDocument::create_displacement_on_selected_faces(int power) {
+  if (selected_faces.empty()) return 0;
+  power = std::clamp(power, 2, 4);
+  push_undo("Create Displacement");
+  int created = 0;
+  for (const auto &fr : selected_faces) {
+    if (fr.solid_index < 0 || static_cast<size_t>(fr.solid_index) >= solids.size()) continue;
+    auto &s = solids[static_cast<size_t>(fr.solid_index)];
+    if (fr.side_index < 0 || static_cast<size_t>(fr.side_index) >= s.brush.sides.size()) continue;
+    auto &sd = s.brush.sides[static_cast<size_t>(fr.side_index)];
+    if (sd.winding.size() != 4) continue;
+    Displacement d;
+    d.init_flat(power, sd.winding.pts[0]);
+    s.disps[static_cast<size_t>(fr.side_index)] = std::move(d);
+    sd.has_dispinfo = true;
+    s.auto_visgroup = "Displacements";
+    assign_solid_wire_color(s);
+    ++created;
+  }
+  if (created > 0) mark_geometry_dirty();
+  return created;
+}
+
+int MapDocument::destroy_displacement_on_selected_faces() {
+  if (selected_faces.empty()) return 0;
+  push_undo("Destroy Displacement");
+  int removed = 0;
+  for (const auto &fr : selected_faces) {
+    if (fr.solid_index < 0 || static_cast<size_t>(fr.solid_index) >= solids.size()) continue;
+    auto &s = solids[static_cast<size_t>(fr.solid_index)];
+    if (s.disps.erase(static_cast<size_t>(fr.side_index)) > 0) {
+      if (fr.side_index >= 0 && static_cast<size_t>(fr.side_index) < s.brush.sides.size()) {
+        s.brush.sides[static_cast<size_t>(fr.side_index)].has_dispinfo = false;
+      }
+      if (s.disps.empty()) {
+        s.auto_visgroup = classify_solid_visgroup(s.brush, "", false);
+        assign_solid_wire_color(s);
+      }
+      ++removed;
+    }
+  }
+  if (removed > 0) mark_geometry_dirty();
+  return removed;
+}
+
+bool MapDocument::sculpt_displacement_at(const Vec3 &center, double radius, double strength,
+                                         bool raise, bool smooth, bool paint_alpha) {
+  bool any_changed = false;
+  double r2 = radius * radius;
+  for (auto &s : solids) {
+    if (!is_solid_visible(s) || s.disps.empty()) continue;
+    for (auto &[si, disp] : s.disps) {
+      if (si >= s.brush.sides.size()) continue;
+      const auto &sd = s.brush.sides[si];
+      if (sd.winding.size() != 4) continue;
+      std::array<Vec3, 4> quad = {sd.winding.pts[0], sd.winding.pts[1],
+                                  sd.winding.pts[2], sd.winding.pts[3]};
+      auto pts = disp.build_vertices(quad, sd.plane.normal);
+      int side = disp.side_verts();
+      if (static_cast<int>(pts.size()) != side * side) continue;
+
+      std::vector<double> old_d = disp.distances;
+      for (int r = 0; r < side; ++r) {
+        for (int c = 0; c < side; ++c) {
+          size_t idx = static_cast<size_t>(r * side + c);
+          double d2 = (pts[idx] - center).length_sq();
+          if (d2 >= r2) continue;
+          double t = std::sqrt(d2) / std::max(1.0, radius);
+          double falloff = 0.5 * (1.0 + std::cos(t * kPi));  // smooth cosine brush falloff
+          if (paint_alpha) {
+            double delta = (raise ? 40.0 : -40.0) * falloff;
+            disp.alphas[idx] = std::clamp(disp.alphas[idx] + delta, 0.0, 255.0);
+          } else if (smooth) {
+            double avg = 0.0;
+            int cnt = 0;
+            for (int dr = -1; dr <= 1; ++dr) {
+              for (int dc = -1; dc <= 1; ++dc) {
+                int nr = r + dr, nc = c + dc;
+                if (nr >= 0 && nr < side && nc >= 0 && nc < side) {
+                  avg += old_d[static_cast<size_t>(nr * side + nc)];
+                  ++cnt;
+                }
+              }
+            }
+            if (cnt > 0) {
+              disp.distances[idx] = old_d[idx] + (avg / cnt - old_d[idx]) * (0.45 * falloff);
+            }
+          } else {
+            // Ensure displacement normal is valid (default to face normal)
+            if (disp.normals[idx].length_sq() < 1e-4) disp.normals[idx] = sd.plane.normal;
+            disp.distances[idx] += (raise ? strength : -strength) * falloff;
+          }
+          any_changed = true;
+        }
+      }
+    }
+  }
+  if (any_changed) mark_geometry_dirty();
+  return any_changed;
+}
+
+int MapDocument::noise_selected_displacements(double min_v, double max_v) {
+  push_undo("Displacement Noise");
+  int cnt = 0;
+  uint32_t seed = 1337u;
+  auto next_rand01 = [&]() -> double {
+    seed = seed * 1664525u + 1013904223u;
+    return static_cast<double>((seed >> 8) & 0xFFFFu) / 65535.0;
+  };
+  for (const auto &fr : selected_faces) {
+    if (fr.solid_index < 0 || static_cast<size_t>(fr.solid_index) >= solids.size()) continue;
+    auto &s = solids[static_cast<size_t>(fr.solid_index)];
+    auto it = s.disps.find(static_cast<size_t>(fr.side_index));
+    if (it == s.disps.end()) continue;
+    auto &disp = it->second;
+    const Vec3 &fn = s.brush.sides[static_cast<size_t>(fr.side_index)].plane.normal;
+    for (size_t i = 0; i < disp.distances.size(); ++i) {
+      if (disp.normals[i].length_sq() < 1e-4) disp.normals[i] = fn;
+      disp.distances[i] += min_v + (max_v - min_v) * next_rand01();
+    }
+    ++cnt;
+  }
+  if (cnt > 0) mark_geometry_dirty();
+  return cnt;
+}
+
+int MapDocument::subdivide_selected_displacements() {
+  push_undo("Subdivide Displacement");
+  int cnt = 0;
+  for (const auto &fr : selected_faces) {
+    if (fr.solid_index < 0 || static_cast<size_t>(fr.solid_index) >= solids.size()) continue;
+    auto &s = solids[static_cast<size_t>(fr.solid_index)];
+    auto it = s.disps.find(static_cast<size_t>(fr.side_index));
+    if (it == s.disps.end()) continue;
+    auto &disp = it->second;
+    int side = disp.side_verts();
+    for (int pass = 0; pass < 2; ++pass) {
+      auto old_d = disp.distances;
+      for (int r = 1; r + 1 < side; ++r) {
+        for (int c = 1; c + 1 < side; ++c) {
+          size_t idx = static_cast<size_t>(r * side + c);
+          double avg = 0.25 * (old_d[idx - 1] + old_d[idx + 1] +
+                               old_d[idx - static_cast<size_t>(side)] +
+                               old_d[idx + static_cast<size_t>(side)]);
+          disp.distances[idx] = 0.5 * old_d[idx] + 0.5 * avg;
+        }
+      }
+    }
+    disp.subdiv = 1;
+    ++cnt;
+  }
+  if (cnt > 0) mark_geometry_dirty();
+  return cnt;
+}
+
+int MapDocument::sew_selected_displacements() {
+  push_undo("Sew Displacements");
+  struct EdgeVert {
+    size_t solid_i;
+    size_t side_i;
+    size_t vert_i;
+    Vec3 base_pos;
+  };
+  std::vector<EdgeVert> boundary;
+  for (size_t si = 0; si < solids.size(); ++si) {
+    const auto &s = solids[si];
+    if (!is_solid_visible(s) || s.disps.empty()) continue;
+    for (const auto &[fi, disp] : s.disps) {
+      if (fi >= s.brush.sides.size()) continue;
+      const auto &sd = s.brush.sides[fi];
+      if (sd.winding.size() != 4) continue;
+      Displacement flat;
+      flat.init_flat(disp.power, disp.start_position);
+      std::array<Vec3, 4> quad = {sd.winding.pts[0], sd.winding.pts[1],
+                                  sd.winding.pts[2], sd.winding.pts[3]};
+      auto base_pts = flat.build_vertices(quad, sd.plane.normal);
+      int side = disp.side_verts();
+      for (int r = 0; r < side; ++r) {
+        for (int c = 0; c < side; ++c) {
+          if (r == 0 || c == 0 || r == side - 1 || c == side - 1) {
+            size_t vi = static_cast<size_t>(r * side + c);
+            boundary.push_back({si, fi, vi, base_pts[vi]});
+          }
+        }
+      }
+    }
+  }
+  int sewn = 0;
+  std::vector<bool> done(boundary.size(), false);
+  for (size_t i = 0; i < boundary.size(); ++i) {
+    if (done[i]) continue;
+    std::vector<size_t> grp = {i};
+    for (size_t j = i + 1; j < boundary.size(); ++j) {
+      if (!done[j] && (boundary[j].base_pos - boundary[i].base_pos).length_sq() < 1.0) {
+        grp.push_back(j);
+        done[j] = true;
+      }
+    }
+    if (grp.size() >= 2) {
+      double avg_d = 0.0;
+      for (size_t gi : grp) {
+        const auto &ev = boundary[gi];
+        avg_d += solids[ev.solid_i].disps[ev.side_i].distances[ev.vert_i];
+      }
+      avg_d /= static_cast<double>(grp.size());
+      for (size_t gi : grp) {
+        const auto &ev = boundary[gi];
+        solids[ev.solid_i].disps[ev.side_i].distances[ev.vert_i] = avg_d;
+      }
+      ++sewn;
+    }
+  }
+  if (sewn > 0) mark_geometry_dirty();
+  return sewn;
+}
+
+void MapDocument::rebuild_vertex_handles() {
+  vertex_handles.clear();
+  for (size_t si = 0; si < solids.size(); ++si) {
+    const auto &s = solids[si];
+    if (!s.selected || !is_solid_visible(s)) continue;
+    // Deduplicate unique corner vertices per solid
+    std::vector<Vec3> uniq;
+    for (const auto &sd : s.brush.sides) {
+      for (const auto &pt : sd.winding.pts) {
+        bool dup = false;
+        for (const auto &u : uniq) {
+          if ((u - pt).length_sq() < 0.25) { dup = true; break; }
+        }
+        if (!dup) {
+          uniq.push_back(pt);
+          vertex_handles.push_back({static_cast<int>(si), pt, false, {}, {}, false});
+        }
+      }
+    }
+    // Edge midpoints (yellow handles in Hammer Vertex Tool!)
+    std::vector<std::pair<Vec3, Vec3>> uniq_edges;
+    for (const auto &sd : s.brush.sides) {
+      for (size_t k = 0; k < sd.winding.size(); ++k) {
+        Vec3 a = sd.winding.pts[k];
+        Vec3 b = sd.winding.pts[(k + 1) % sd.winding.size()];
+        Vec3 mid = (a + b) * 0.5;
+        bool dup = false;
+        for (const auto &e : uniq_edges) {
+          if (((e.first + e.second) * 0.5 - mid).length_sq() < 0.25) { dup = true; break; }
+        }
+        if (!dup) {
+          uniq_edges.emplace_back(a, b);
+          vertex_handles.push_back({static_cast<int>(si), mid, true, a, b, false});
+        }
+      }
+    }
+  }
+}
+
+void MapDocument::move_selected_vertices(const Vec3 &delta) {
+  if (delta.length_sq() < 1e-10) return;
+  // Collect all target vertex positions to move (from selected corner handles + selected edge midpoints)
+  struct MoveTarget {
+    int solid_index;
+    Vec3 old_pos;
+  };
+  std::vector<MoveTarget> targets;
+  for (auto &vh : vertex_handles) {
+    if (!vh.selected) continue;
+    if (vh.is_edge_mid) {
+      targets.push_back({vh.solid_index, vh.edge_a});
+      targets.push_back({vh.solid_index, vh.edge_b});
+      vh.edge_a += delta;
+      vh.edge_b += delta;
+      vh.pos += delta;
+    } else {
+      targets.push_back({vh.solid_index, vh.pos});
+      vh.pos += delta;
+    }
+  }
+  if (targets.empty()) return;
+
+  std::vector<bool> touched(solids.size(), false);
+  for (const auto &mt : targets) {
+    if (mt.solid_index < 0 || static_cast<size_t>(mt.solid_index) >= solids.size()) continue;
+    auto &s = solids[static_cast<size_t>(mt.solid_index)];
+    for (auto &sd : s.brush.sides) {
+      for (auto &pt : sd.winding.pts) {
+        if ((pt - mt.old_pos).length_sq() < 0.5) {
+          pt += delta;
+          touched[static_cast<size_t>(mt.solid_index)] = true;
+        }
+      }
+    }
+  }
+
+  for (size_t si = 0; si < solids.size(); ++si) {
+    if (!touched[si]) continue;
+    auto &s = solids[si];
+    Vec3 cen{};
+    size_t pcnt = 0;
+    for (const auto &sd : s.brush.sides) {
+      for (const auto &pt : sd.winding.pts) { cen += pt; ++pcnt; }
+    }
+    if (pcnt > 0) cen = cen / static_cast<double>(pcnt);
+
+    // Recompute each side's plane from its updated winding via Newell normal (handles quads cleanly!)
+    for (auto &sd : s.brush.sides) {
+      if (sd.winding.size() < 3) continue;
+      Vec3 n{0, 0, 0};
+      Vec3 fcen{0, 0, 0};
+      const size_t kN = sd.winding.size();
+      for (size_t k = 0; k < kN; ++k) {
+        const Vec3 &a = sd.winding.pts[k];
+        const Vec3 &b = sd.winding.pts[(k + 1) % kN];
+        n.x += (a.y - b.y) * (a.z + b.z);
+        n.y += (a.z - b.z) * (a.x + b.x);
+        n.z += (a.x - b.x) * (a.y + b.y);
+        fcen += a;
+      }
+      fcen = fcen / static_cast<double>(kN);
+      double nl = n.length();
+      if (nl > 1e-5) {
+        n = n / nl;
+        if (n.dot(fcen - cen) < 0.0) n = n * -1.0;
+        sd.plane.normal = n;
+        sd.plane.dist = n.dot(fcen);
+      }
+    }
+    s.brush.build_windings();
+  }
+  mark_geometry_dirty();
+}
+
+int MapDocument::merge_selected_vertices() {
+  Vec3 avg{0, 0, 0};
+  int cnt = 0;
+  for (const auto &vh : vertex_handles) {
+    if (vh.selected && !vh.is_edge_mid) { avg += vh.pos; ++cnt; }
+  }
+  if (cnt < 2) return 0;
+  push_undo("Merge Vertices");
+  avg = snap_vec(avg / static_cast<double>(cnt));
+  for (auto &vh : vertex_handles) {
+    if (vh.selected && !vh.is_edge_mid) {
+      Vec3 d = avg - vh.pos;
+      // Move individually toward average
+      if (vh.solid_index >= 0 && static_cast<size_t>(vh.solid_index) < solids.size()) {
+        for (auto &sd : solids[static_cast<size_t>(vh.solid_index)].brush.sides) {
+          for (auto &pt : sd.winding.pts) {
+            if ((pt - vh.pos).length_sq() < 0.5) pt = avg;
+          }
+        }
+      }
+      vh.pos = avg;
+    }
+  }
+  // Re-solve planes on all selected solids
+  for (auto &s : solids) {
+    if (!s.selected) continue;
+    Vec3 cen = s.bounds().center();
+    for (auto &sd : s.brush.sides) {
+      if (sd.winding.size() < 3) continue;
+      Vec3 p0 = sd.winding.pts[0], p1 = sd.winding.pts[1], p2 = sd.winding.pts[2];
+      Plane np = Plane::from_points(p0, p1, p2);
+      if (np.normal.length_sq() > 1e-5) {
+        if (np.normal.dot(p0 - cen) < 0.0) { np.normal = np.normal * -1.0; np.dist = -np.dist; }
+        sd.plane = np;
+      }
+    }
+    s.brush.build_windings();
+  }
+  rebuild_vertex_handles();
+  mark_geometry_dirty();
+  return cnt;
+}
+
+int MapDocument::create_decal_at(const Vec3 &pos, const std::string &material) {
+  push_undo("Create Decal");
+  int idx = create_point_entity("infodecal", pos);
+  if (idx >= 0) {
+    entities[static_cast<size_t>(idx)].set_prop("texture", material);
+  }
+  return idx;
+}
+
+int MapDocument::create_overlay_at(const Vec3 &pos, const Vec3 &normal, const std::string &material) {
+  push_undo("Create Overlay");
+  int idx = create_point_entity("info_overlay", pos);
+  if (idx >= 0) {
+    auto &e = entities[static_cast<size_t>(idx)];
+    e.set_prop("material", material);
+    Vec3 n = normal.normalized();
+    Vec3 u = n.cross(std::abs(n.z) < 0.9 ? Vec3{0, 0, 1} : Vec3{1, 0, 0}).normalized();
+    Vec3 v = n.cross(u).normalized();
+    auto fmt = [](const Vec3 &p) {
+      std::ostringstream os;
+      os << p.x << " " << p.y << " " << p.z;
+      return os.str();
+    };
+    e.set_prop("BasisOrigin", fmt(pos));
+    e.set_prop("BasisNormal", fmt(n));
+    e.set_prop("BasisU", fmt(u));
+    e.set_prop("BasisV", fmt(v));
+    e.set_prop("uv0", "-32 -32 0");
+    e.set_prop("uv1", "-32 32 0");
+    e.set_prop("uv2", "32 32 0");
+    e.set_prop("uv3", "32 -32 0");
+    e.set_prop("StartU", "0"); e.set_prop("EndU", "1");
+    e.set_prop("StartV", "0"); e.set_prop("EndV", "1");
+  }
+  return idx;
+}
+
 std::vector<MapProblem> MapDocument::check_problems() const {
   VmfDocument doc = build_vmf_document();
   return check_vmf_for_problems(doc);

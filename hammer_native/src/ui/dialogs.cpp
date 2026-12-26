@@ -7,6 +7,10 @@
 #include <QFormLayout>
 #include <QHBoxLayout>
 #include <QHeaderView>
+#include <QCloseEvent>
+#include <QGridLayout>
+#include <QGroupBox>
+#include <QInputDialog>
 #include <QLabel>
 #include <QMessageBox>
 #include <QPushButton>
@@ -361,6 +365,290 @@ void RunMapDialog::run_next_step() {
             run_next_step();
           });
   proc_->start(st.program, st.args);
+}
+
+// ---- FaceEditDialog (Shift+A Non-Modal Face Edit Sheet) ----
+FaceEditDialog::FaceEditDialog(MapDocument *doc, QWidget *parent)
+    : QDialog(parent), doc_(doc) {
+  setWindowTitle("Face Edit Sheet (Shift+A)");
+  setWindowFlags(windowFlags() | Qt::Tool);
+  resize(370, 410);
+
+  auto *root = new QVBoxLayout(this);
+  auto *tabs = new QTabWidget();
+
+  // ---- Tab 1: Material & Valve220 UV ----
+  auto *mat_tab = new QWidget();
+  auto *ml = new QVBoxLayout(mat_tab);
+
+  auto *uv_grid = new QGridLayout();
+  scale_x_ = new QDoubleSpinBox(); scale_x_->setRange(-16.0, 16.0); scale_x_->setSingleStep(0.05); scale_x_->setValue(0.25);
+  scale_y_ = new QDoubleSpinBox(); scale_y_->setRange(-16.0, 16.0); scale_y_->setSingleStep(0.05); scale_y_->setValue(0.25);
+  shift_x_ = new QDoubleSpinBox(); shift_x_->setRange(-4096.0, 4096.0); shift_x_->setSingleStep(8.0);
+  shift_y_ = new QDoubleSpinBox(); shift_y_->setRange(-4096.0, 4096.0); shift_y_->setSingleStep(8.0);
+  rot_spin_ = new QDoubleSpinBox(); rot_spin_->setRange(-360.0, 360.0); rot_spin_->setSingleStep(15.0);
+  lm_scale_ = new QSpinBox(); lm_scale_->setRange(2, 128); lm_scale_->setValue(16);
+  smooth_grp_ = new QSpinBox(); smooth_grp_->setRange(0, 32);
+
+  uv_grid->addWidget(new QLabel("Texture Scale X:"), 0, 0); uv_grid->addWidget(scale_x_, 0, 1);
+  uv_grid->addWidget(new QLabel("Y:"), 0, 2); uv_grid->addWidget(scale_y_, 0, 3);
+  uv_grid->addWidget(new QLabel("Texture Shift X:"), 1, 0); uv_grid->addWidget(shift_x_, 1, 1);
+  uv_grid->addWidget(new QLabel("Y:"), 1, 2); uv_grid->addWidget(shift_y_, 1, 3);
+  uv_grid->addWidget(new QLabel("Rotation:"), 2, 0); uv_grid->addWidget(rot_spin_, 2, 1);
+  uv_grid->addWidget(new QLabel("Lightmap:"), 2, 2); uv_grid->addWidget(lm_scale_, 2, 3);
+  uv_grid->addWidget(new QLabel("Smoothing:"), 3, 0); uv_grid->addWidget(smooth_grp_, 3, 1);
+  ml->addLayout(uv_grid);
+
+  // Justify buttons (L, R, Fit, T, B, C)
+  auto *gb_just = new QGroupBox("Justify");
+  auto *jl = new QHBoxLayout(gb_just);
+  auto add_j = [&](const char *lbl, source_core::TextureJustify mode) {
+    auto *b = new QPushButton(lbl);
+    b->setMaximumWidth(44);
+    connect(b, &QPushButton::clicked, this, [this, mode]() {
+      if (!doc_) return;
+      doc_->justify_selected_faces(mode);
+      refresh_from_selection();
+      emit documentChanged();
+    });
+    jl->addWidget(b);
+  };
+  add_j("L", source_core::TextureJustify::Left);
+  add_j("R", source_core::TextureJustify::Right);
+  add_j("Fit", source_core::TextureJustify::Fit);
+  add_j("T", source_core::TextureJustify::Top);
+  add_j("B", source_core::TextureJustify::Bottom);
+  add_j("C", source_core::TextureJustify::Center);
+  ml->addWidget(gb_just);
+
+  // Align buttons (World / Face)
+  auto *align_row = new QHBoxLayout();
+  auto *btn_aw = new QPushButton("Align: World");
+  auto *btn_af = new QPushButton("Align: Face");
+  connect(btn_aw, &QPushButton::clicked, this, [this]() {
+    if (!doc_) return;
+    doc_->align_selected_faces(true);
+    refresh_from_selection();
+    emit documentChanged();
+  });
+  connect(btn_af, &QPushButton::clicked, this, [this]() {
+    if (!doc_) return;
+    doc_->align_selected_faces(false);
+    refresh_from_selection();
+    emit documentChanged();
+  });
+  align_row->addWidget(btn_aw);
+  align_row->addWidget(btn_af);
+  ml->addLayout(align_row);
+
+  // Material field & Apply
+  mat_edit_ = new QLineEdit(doc_ ? QString::fromStdString(doc_->current_material) : "");
+  auto *mat_row = new QHBoxLayout();
+  mat_row->addWidget(new QLabel("Texture:"));
+  mat_row->addWidget(mat_edit_, 1);
+  auto *btn_apply = new QPushButton("Apply");
+  mat_row->addWidget(btn_apply);
+  ml->addLayout(mat_row);
+
+  auto *hint = new QLabel("ЛКМ в 3D = выбрать грань (Ctrl = несколько)\nПКМ в 3D = покрасить грань текущей текстурой");
+  hint->setStyleSheet("color: #9aa5b4; font-size: 10px;");
+  ml->addWidget(hint);
+  ml->addStretch();
+
+  auto wire_uv = [this]() { apply_uv_fields(); };
+  connect(scale_x_, QOverload<double>::of(&QDoubleSpinBox::valueChanged), this, wire_uv);
+  connect(scale_y_, QOverload<double>::of(&QDoubleSpinBox::valueChanged), this, wire_uv);
+  connect(shift_x_, QOverload<double>::of(&QDoubleSpinBox::valueChanged), this, wire_uv);
+  connect(shift_y_, QOverload<double>::of(&QDoubleSpinBox::valueChanged), this, wire_uv);
+  connect(rot_spin_, QOverload<double>::of(&QDoubleSpinBox::valueChanged), this, wire_uv);
+  connect(lm_scale_, QOverload<int>::of(&QSpinBox::valueChanged), this, wire_uv);
+  connect(smooth_grp_, QOverload<int>::of(&QSpinBox::valueChanged), this, wire_uv);
+  connect(btn_apply, &QPushButton::clicked, this, [this]() {
+    if (!doc_) return;
+    doc_->current_material = mat_edit_->text().trimmed().toStdString();
+    for (const auto &fr : doc_->selected_faces) {
+      doc_->apply_material_to_face(fr.solid_index, fr.side_index, doc_->current_material);
+    }
+    emit documentChanged();
+  });
+
+  // ---- Tab 2: Displacement & 3D Sculpt Brush ----
+  auto *disp_tab = new QWidget();
+  auto *dl = new QVBoxLayout(disp_tab);
+
+  auto *create_row = new QHBoxLayout();
+  disp_power_ = new QComboBox();
+  disp_power_->addItems({"Power 2 (5x5)", "Power 3 (9x9)", "Power 4 (17x17)"});
+  disp_power_->setCurrentIndex(1);
+  auto *btn_create = new QPushButton("Create");
+  auto *btn_destroy = new QPushButton("Destroy");
+  create_row->addWidget(disp_power_);
+  create_row->addWidget(btn_create);
+  create_row->addWidget(btn_destroy);
+  dl->addLayout(create_row);
+
+  connect(btn_create, &QPushButton::clicked, this, [this]() {
+    if (!doc_) return;
+    int pw = disp_power_->currentIndex() + 2;
+    int n = doc_->create_displacement_on_selected_faces(pw);
+    if (n == 0) QMessageBox::information(this, "Displacement", "Сначала выберите 4-угольную грань ЛКМ в 3D.");
+    emit documentChanged();
+  });
+  connect(btn_destroy, &QPushButton::clicked, this, [this]() {
+    if (!doc_) return;
+    doc_->destroy_displacement_on_selected_faces();
+    emit documentChanged();
+  });
+
+  auto *gb_sculpt = new QGroupBox("3D Sculpt Brush");
+  auto *sl = new QVBoxLayout(gb_sculpt);
+  auto *mode_row = new QHBoxLayout();
+  btn_paint_geo_ = new QPushButton("Paint Geometry");
+  btn_paint_geo_->setCheckable(true);
+  btn_paint_alpha_ = new QPushButton("Paint Alpha");
+  btn_paint_alpha_->setCheckable(true);
+  mode_row->addWidget(btn_paint_geo_);
+  mode_row->addWidget(btn_paint_alpha_);
+  sl->addLayout(mode_row);
+
+  auto *bform = new QFormLayout();
+  brush_rad_ = new QDoubleSpinBox();
+  brush_rad_->setRange(16.0, 512.0); brush_rad_->setSingleStep(16.0); brush_rad_->setValue(96.0);
+  brush_str_ = new QDoubleSpinBox();
+  brush_str_->setRange(1.0, 64.0); brush_str_->setSingleStep(2.0); brush_str_->setValue(12.0);
+  bform->addRow("Radius (HU):", brush_rad_);
+  bform->addRow("Distance (HU):", brush_str_);
+  sl->addLayout(bform);
+  auto *sh = new QLabel("В 3D: ЛКМ = Поднять | ПКМ = Опустить | Shift+ЛКМ = Сгладить");
+  sh->setStyleSheet("color: #9aa5b4; font-size: 10px;");
+  sl->addWidget(sh);
+  dl->addWidget(gb_sculpt);
+
+  connect(btn_paint_geo_, &QPushButton::toggled, this, [this](bool on) {
+    if (!doc_) return;
+    if (on) { btn_paint_alpha_->setChecked(false); doc_->disp_brush_mode = DispBrushMode::PaintGeo; }
+    else if (!btn_paint_alpha_->isChecked()) doc_->disp_brush_mode = DispBrushMode::None;
+    emit documentChanged();
+  });
+  connect(btn_paint_alpha_, &QPushButton::toggled, this, [this](bool on) {
+    if (!doc_) return;
+    if (on) { btn_paint_geo_->setChecked(false); doc_->disp_brush_mode = DispBrushMode::PaintAlpha; }
+    else if (!btn_paint_geo_->isChecked()) doc_->disp_brush_mode = DispBrushMode::None;
+    emit documentChanged();
+  });
+  connect(brush_rad_, QOverload<double>::of(&QDoubleSpinBox::valueChanged), this, [this](double v) {
+    if (doc_) doc_->disp_brush_radius = v;
+  });
+  connect(brush_str_, QOverload<double>::of(&QDoubleSpinBox::valueChanged), this, [this](double v) {
+    if (doc_) doc_->disp_brush_strength = v;
+  });
+
+  auto *ops_row = new QHBoxLayout();
+  auto *btn_noise = new QPushButton("Noise");
+  auto *btn_subdiv = new QPushButton("Subdivide");
+  auto *btn_sew = new QPushButton("Sew");
+  ops_row->addWidget(btn_noise);
+  ops_row->addWidget(btn_subdiv);
+  ops_row->addWidget(btn_sew);
+  dl->addLayout(ops_row);
+  dl->addStretch();
+
+  connect(btn_noise, &QPushButton::clicked, this, [this]() {
+    if (!doc_) return;
+    bool ok = false;
+    double amp = QInputDialog::getDouble(this, "Displacement Noise", "Амплитуда шума (+/- HU):", 16.0, 1.0, 256.0, 1, &ok);
+    if (ok) { doc_->noise_selected_displacements(-amp, amp); emit documentChanged(); }
+  });
+  connect(btn_subdiv, &QPushButton::clicked, this, [this]() {
+    if (!doc_) return;
+    doc_->subdivide_selected_displacements();
+    emit documentChanged();
+  });
+  connect(btn_sew, &QPushButton::clicked, this, [this]() {
+    if (!doc_) return;
+    int n = doc_->sew_selected_displacements();
+    QMessageBox::information(this, "Sew Displacements", QString("Сшито стыков: %1").arg(n));
+    emit documentChanged();
+  });
+
+  tabs->addTab(mat_tab, "Material");
+  tabs->addTab(disp_tab, "Displacement");
+  root->addWidget(tabs);
+
+  refresh_from_selection();
+}
+
+void FaceEditDialog::refresh_from_selection() {
+  if (!doc_) return;
+  auto *sd = doc_->primary_selected_face();
+  scale_x_->blockSignals(true); scale_y_->blockSignals(true);
+  shift_x_->blockSignals(true); shift_y_->blockSignals(true);
+  rot_spin_->blockSignals(true); lm_scale_->blockSignals(true); smooth_grp_->blockSignals(true);
+  if (sd) {
+    mat_edit_->setText(QString::fromStdString(sd->material));
+    scale_x_->setValue(sd->uv.uaxis.scale);
+    scale_y_->setValue(sd->uv.vaxis.scale);
+    shift_x_->setValue(sd->uv.uaxis.offset);
+    shift_y_->setValue(sd->uv.vaxis.offset);
+    rot_spin_->setValue(sd->uv.rotation);
+    lm_scale_->setValue(sd->uv.lightmap_scale);
+    smooth_grp_->setValue(sd->uv.smoothing_groups);
+  }
+  scale_x_->blockSignals(false); scale_y_->blockSignals(false);
+  shift_x_->blockSignals(false); shift_y_->blockSignals(false);
+  rot_spin_->blockSignals(false); lm_scale_->blockSignals(false); smooth_grp_->blockSignals(false);
+}
+
+void FaceEditDialog::apply_uv_fields() {
+  if (!doc_ || doc_->selected_faces.empty()) return;
+  doc_->apply_face_uv(scale_x_->value(), scale_y_->value(),
+                      shift_x_->value(), shift_y_->value(),
+                      rot_spin_->value(), lm_scale_->value(), smooth_grp_->value());
+  emit documentChanged();
+}
+
+void FaceEditDialog::closeEvent(QCloseEvent *ev) {
+  if (doc_) {
+    doc_->disp_brush_mode = DispBrushMode::None;
+    doc_->has_disp_cursor = false;
+  }
+  btn_paint_geo_->setChecked(false);
+  btn_paint_alpha_->setChecked(false);
+  emit dialogClosed();
+  QDialog::closeEvent(ev);
+}
+
+// ---- PasteSpecialDialog (Ctrl+Shift+V) ----
+PasteSpecialDialog::PasteSpecialDialog(MapDocument *doc, QWidget *parent)
+    : QDialog(parent), doc_(doc) {
+  setWindowTitle("Специальная вставка / Paste Special (Ctrl+Shift+V)");
+  resize(340, 240);
+  auto *lay = new QVBoxLayout(this);
+  auto *form = new QFormLayout();
+  copies_spin_ = new QSpinBox();
+  copies_spin_->setRange(1, 128);
+  copies_spin_->setValue(4);
+  mx_ = new QLineEdit("64"); my_ = new QLineEdit("0"); mz_ = new QLineEdit("0");
+  rx_ = new QLineEdit("0"); ry_ = new QLineEdit("0"); rz_ = new QLineEdit("0");
+  auto *mrow = new QHBoxLayout(); mrow->addWidget(mx_); mrow->addWidget(my_); mrow->addWidget(mz_);
+  auto *rrow = new QHBoxLayout(); rrow->addWidget(rx_); rrow->addWidget(ry_); rrow->addWidget(rz_);
+  form->addRow("Number of copies:", copies_spin_);
+  form->addRow("Offset (X Y Z):", mrow);
+  form->addRow("Rotation (X Y Z°):", rrow);
+  lay->addLayout(form);
+
+  auto *btns = new QDialogButtonBox(QDialogButtonBox::Ok | QDialogButtonBox::Cancel);
+  connect(btns, &QDialogButtonBox::accepted, this, [this]() {
+    if (doc_) {
+      doc_->paste_special(copies_spin_->value(),
+                          {mx_->text().toDouble(), my_->text().toDouble(), mz_->text().toDouble()},
+                          {rx_->text().toDouble(), ry_->text().toDouble(), rz_->text().toDouble()});
+      emit documentChanged();
+    }
+    accept();
+  });
+  connect(btns, &QDialogButtonBox::rejected, this, &QDialog::reject);
+  lay->addWidget(btns);
 }
 
 // ---- TransformDialog (Ctrl+M) ----
