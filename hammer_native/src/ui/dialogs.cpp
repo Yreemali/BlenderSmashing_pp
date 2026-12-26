@@ -1,6 +1,9 @@
 #include "ui/dialogs.hpp"
+#include "ui/browsers.hpp"
 
 #include <QApplication>
+#include <QCloseEvent>
+#include <QColorDialog>
 #include <QDialogButtonBox>
 #include <QDir>
 #include <QFileInfo>
@@ -21,34 +24,55 @@
 
 namespace hammer {
 
-// ---- ObjectPropertiesDialog (Alt+Enter) ----
+// ---- ObjectPropertiesDialog (Alt+Enter with FGD SmartEdit, Flags, Color & Model Pickers!) ----
 ObjectPropertiesDialog::ObjectPropertiesDialog(MapDocument *doc, QWidget *parent)
     : QDialog(parent), doc_(doc) {
   setWindowTitle("Свойства объекта / Object Properties (Alt+Enter)");
-  resize(520, 440);
+  resize(580, 480);
 
   auto *root = new QVBoxLayout(this);
   auto *top = new QHBoxLayout();
   top->addWidget(new QLabel("Class:"));
-  cls_edit_ = new QLineEdit();
-  top->addWidget(cls_edit_);
+  cls_combo_ = new QComboBox();
+  cls_combo_->setEditable(true);
+  if (doc_) {
+    QStringList all_cls;
+    for (const auto &[name, fc] : doc_->fgd.classes) {
+      if (fc.kind != "BaseClass") all_cls.append(QString::fromStdString(name));
+    }
+    all_cls.sort();
+    cls_combo_->addItems(all_cls);
+  }
+  top->addWidget(cls_combo_, 1);
   root->addLayout(top);
 
+  cls_help_ = new QLabel();
+  cls_help_->setWordWrap(true);
+  cls_help_->setStyleSheet("color: #9aa5b4; font-size: 10px;");
+  root->addWidget(cls_help_);
+
   auto *tabs = new QTabWidget();
-  // KeyValues tab
+
+  // Tab 1: Class Info / KeyValues (with Color Picker & Model Browser buttons!)
   auto *kv_page = new QWidget();
   auto *kv_lay = new QVBoxLayout(kv_page);
   kv_table_ = new QTableWidget(0, 2);
   kv_table_->setHorizontalHeaderLabels({"Key", "Value"});
   kv_table_->horizontalHeader()->setStretchLastSection(true);
   kv_lay->addWidget(kv_table_);
+
   auto *kv_btns = new QHBoxLayout();
   auto *btn_add_kv = new QPushButton("+ Add Key");
   auto *btn_del_kv = new QPushButton("- Delete Key");
+  auto *btn_pick_col = new QPushButton("🎨 Color...");
+  auto *btn_pick_mdl = new QPushButton("📦 Model (.mdl)...");
   kv_btns->addWidget(btn_add_kv);
   kv_btns->addWidget(btn_del_kv);
+  kv_btns->addWidget(btn_pick_col);
+  kv_btns->addWidget(btn_pick_mdl);
   kv_btns->addStretch();
   kv_lay->addLayout(kv_btns);
+
   connect(btn_add_kv, &QPushButton::clicked, this, [this]() {
     int r = kv_table_->rowCount();
     kv_table_->insertRow(r);
@@ -59,9 +83,50 @@ ObjectPropertiesDialog::ObjectPropertiesDialog(MapDocument *doc, QWidget *parent
     int r = kv_table_->currentRow();
     if (r >= 0) kv_table_->removeRow(r);
   });
-  tabs->addTab(kv_page, "Class Info / KeyValues");
+  connect(btn_pick_col, &QPushButton::clicked, this, [this]() {
+    int r = kv_table_->currentRow();
+    if (r < 0) return;
+    QColor col = QColorDialog::getColor(Qt::white, this, "Выбор цвета (Source RGB)");
+    if (!col.isValid()) return;
+    auto *ki = kv_table_->item(r, 0);
+    auto *vi = kv_table_->item(r, 1);
+    QString k = ki ? ki->text().toLower() : "";
+    QString cur = vi ? vi->text() : "";
+    if (k == "_light" || k == "_ambient") {
+      QStringList parts = cur.split(' ', Qt::SkipEmptyParts);
+      QString inten = (parts.size() >= 4) ? parts[3] : "250";
+      kv_table_->setItem(r, 1, new QTableWidgetItem(QString("%1 %2 %3 %4").arg(col.red()).arg(col.green()).arg(col.blue()).arg(inten)));
+    } else {
+      kv_table_->setItem(r, 1, new QTableWidgetItem(QString("%1 %2 %3").arg(col.red()).arg(col.green()).arg(col.blue())));
+    }
+  });
+  connect(btn_pick_mdl, &QPushButton::clicked, this, [this]() {
+    if (!doc_) return;
+    ModelBrowserDialog mb(doc_, "", this);
+    if (mb.exec() == QDialog::Accepted && !mb.selected_model().empty()) {
+      QString m = QString::fromStdString(mb.selected_model());
+      for (int r = 0; r < kv_table_->rowCount(); ++r) {
+        if (kv_table_->item(r, 0) && kv_table_->item(r, 0)->text().toLower() == "model") {
+          kv_table_->setItem(r, 1, new QTableWidgetItem(m));
+          return;
+        }
+      }
+      int r = kv_table_->rowCount();
+      kv_table_->insertRow(r);
+      kv_table_->setItem(r, 0, new QTableWidgetItem("model"));
+      kv_table_->setItem(r, 1, new QTableWidgetItem(m));
+    }
+  });
+  tabs->addTab(kv_page, "Class Info");
 
-  // Outputs I/O tab
+  // Tab 2: FGD Flags (spawnflags checkboxes!)
+  auto *flags_page = new QWidget();
+  auto *fl_lay = new QVBoxLayout(flags_page);
+  flags_list_ = new QListWidget();
+  fl_lay->addWidget(flags_list_);
+  tabs->addTab(flags_page, "Flags");
+
+  // Tab 3: Outputs (I/O)
   auto *io_page = new QWidget();
   auto *io_lay = new QVBoxLayout(io_page);
   io_table_ = new QTableWidget(0, 2);
@@ -79,6 +144,8 @@ ObjectPropertiesDialog::ObjectPropertiesDialog(MapDocument *doc, QWidget *parent
   tabs->addTab(io_page, "Outputs (I/O)");
   root->addWidget(tabs);
 
+  connect(cls_combo_, &QComboBox::currentTextChanged, this, &ObjectPropertiesDialog::rebuild_fgd_flags_and_help);
+
   auto *btns = new QDialogButtonBox(QDialogButtonBox::Apply | QDialogButtonBox::Ok | QDialogButtonBox::Cancel);
   connect(btns->button(QDialogButtonBox::Apply), &QPushButton::clicked, this, &ObjectPropertiesDialog::apply_changes);
   connect(btns, &QDialogButtonBox::accepted, this, [this]() { apply_changes(); accept(); });
@@ -88,13 +155,35 @@ ObjectPropertiesDialog::ObjectPropertiesDialog(MapDocument *doc, QWidget *parent
   refresh();
 }
 
+void ObjectPropertiesDialog::rebuild_fgd_flags_and_help() {
+  flags_list_->clear();
+  cls_help_->clear();
+  if (!doc_) return;
+  const auto *fc = doc_->fgd.find_class(cls_combo_->currentText().trimmed().toStdString());
+  if (!fc) return;
+  if (!fc->description.empty()) cls_help_->setText(QString::fromStdString(fc->description));
+  int cur_flags = 0;
+  if (target_entity_idx_ >= 0) {
+    cur_flags = std::atoi(doc_->entities[static_cast<size_t>(target_entity_idx_)].get_prop("spawnflags", "0").c_str());
+  }
+  for (const auto &prop : fc->properties) {
+    if (prop.name == "spawnflags") {
+      for (const auto &fl : prop.flags) {
+        auto *it = new QListWidgetItem(QString("[%1] %2").arg(fl.bit).arg(QString::fromStdString(fl.display_name)));
+        it->setData(Qt::UserRole, fl.bit);
+        it->setCheckState((cur_flags & fl.bit) ? Qt::Checked : Qt::Unchecked);
+        flags_list_->addItem(it);
+      }
+    }
+  }
+}
+
 void ObjectPropertiesDialog::refresh() {
   target_entity_idx_ = -1;
   kv_table_->setRowCount(0);
   io_table_->setRowCount(0);
   if (!doc_) return;
 
-  // Find selected point entity or owner entity of selected brush
   for (size_t i = 0; i < doc_->entities.size(); ++i) {
     if (!doc_->entities[i].is_brush_entity && doc_->entities[i].selected) {
       target_entity_idx_ = static_cast<int>(i);
@@ -105,10 +194,7 @@ void ObjectPropertiesDialog::refresh() {
     for (const auto &s : doc_->solids) {
       if (s.selected && s.owner_entity_id > 0) {
         for (size_t i = 0; i < doc_->entities.size(); ++i) {
-          if (doc_->entities[i].id == s.owner_entity_id) {
-            target_entity_idx_ = static_cast<int>(i);
-            break;
-          }
+          if (doc_->entities[i].id == s.owner_entity_id) { target_entity_idx_ = static_cast<int>(i); break; }
         }
         break;
       }
@@ -116,13 +202,13 @@ void ObjectPropertiesDialog::refresh() {
   }
 
   if (target_entity_idx_ < 0) {
-    cls_edit_->setText("worldspawn (World Brush)");
-    cls_edit_->setEnabled(false);
+    cls_combo_->setCurrentText("worldspawn (World Brush)");
+    cls_combo_->setEnabled(false);
     return;
   }
-  cls_edit_->setEnabled(true);
+  cls_combo_->setEnabled(true);
   const auto &e = doc_->entities[static_cast<size_t>(target_entity_idx_)];
-  cls_edit_->setText(QString::fromStdString(e.classname));
+  cls_combo_->setCurrentText(QString::fromStdString(e.classname));
   for (const auto &[k, v] : e.properties) {
     int r = kv_table_->rowCount();
     kv_table_->insertRow(r);
@@ -135,6 +221,7 @@ void ObjectPropertiesDialog::refresh() {
     io_table_->setItem(r, 0, new QTableWidgetItem(QString::fromStdString(k)));
     io_table_->setItem(r, 1, new QTableWidgetItem(QString::fromStdString(v)));
   }
+  rebuild_fgd_flags_and_help();
 }
 
 void ObjectPropertiesDialog::apply_changes() {
@@ -150,7 +237,15 @@ void ObjectPropertiesDialog::apply_changes() {
     std::string v = vi->text().toStdString();
     if (!k.empty()) e.set_prop(k, v);
   }
-  e.set_prop("classname", cls_edit_->text().toStdString());
+  e.set_prop("classname", cls_combo_->currentText().trimmed().toStdString());
+  if (flags_list_->count() > 0) {
+    int sf = 0;
+    for (int r = 0; r < flags_list_->count(); ++r) {
+      auto *it = flags_list_->item(r);
+      if (it && it->checkState() == Qt::Checked) sf |= it->data(Qt::UserRole).toInt();
+    }
+    e.set_prop("spawnflags", std::to_string(sf));
+  }
   e.connections.clear();
   for (int r = 0; r < io_table_->rowCount(); ++r) {
     auto *ki = io_table_->item(r, 0);
@@ -161,6 +256,119 @@ void ObjectPropertiesDialog::apply_changes() {
   }
   doc_->mark_geometry_dirty();
   emit documentChanged();
+}
+
+// ---- EntityReportDialog (Map -> Entity Report) ----
+EntityReportDialog::EntityReportDialog(MapDocument *doc, QWidget *parent)
+    : QDialog(parent), doc_(doc) {
+  setWindowTitle("Entity Report (Все энтити на карте)");
+  resize(540, 440);
+  auto *lay = new QVBoxLayout(this);
+  filter_edit_ = new QLineEdit();
+  filter_edit_->setPlaceholderText("Фильтр по классу, targetname или модели...");
+  list_ = new QListWidget();
+  lay->addWidget(filter_edit_);
+  lay->addWidget(list_, 1);
+
+  auto *row = new QHBoxLayout();
+  auto *btn_goto = new QPushButton("Go To (Показать)");
+  auto *btn_del = new QPushButton("Delete");
+  auto *btn_close = new QPushButton("Закрыть");
+  row->addWidget(btn_goto);
+  row->addWidget(btn_del);
+  row->addStretch();
+  row->addWidget(btn_close);
+  lay->addLayout(row);
+
+  connect(filter_edit_, &QLineEdit::textChanged, this, &EntityReportDialog::populate);
+  connect(btn_goto, &QPushButton::clicked, this, [this]() {
+    int r = list_->currentRow();
+    if (!doc_ || r < 0 || static_cast<size_t>(r) >= row_to_ent_.size()) return;
+    int ei = row_to_ent_[static_cast<size_t>(r)];
+    doc_->clear_selection();
+    auto &e = doc_->entities[static_cast<size_t>(ei)];
+    e.selected = true;
+    source_core::Vec3 target = e.origin;
+    if (e.is_brush_entity) {
+      for (auto &s : doc_->solids) {
+        if (s.owner_entity_id == e.id) { s.selected = true; target = s.bounds().center(); }
+      }
+    }
+    doc_->mark_selection_dirty();
+    emit focusEntityRequested(target);
+  });
+  connect(list_, &QListWidget::itemDoubleClicked, this, [btn_goto](QListWidgetItem *) { btn_goto->click(); });
+  connect(btn_del, &QPushButton::clicked, this, [this]() {
+    int r = list_->currentRow();
+    if (!doc_ || r < 0 || static_cast<size_t>(r) >= row_to_ent_.size()) return;
+    int ei = row_to_ent_[static_cast<size_t>(r)];
+    doc_->push_undo("Delete Entity");
+    doc_->entities.erase(doc_->entities.begin() + ei);
+    doc_->mark_geometry_dirty();
+    populate();
+    emit documentChanged();
+  });
+  connect(btn_close, &QPushButton::clicked, this, &QDialog::reject);
+  populate();
+}
+
+void EntityReportDialog::populate() {
+  list_->clear();
+  row_to_ent_.clear();
+  if (!doc_) return;
+  QString q = filter_edit_->text().trimmed().toLower();
+  for (size_t i = 0; i < doc_->entities.size(); ++i) {
+    const auto &e = doc_->entities[i];
+    QString tn = QString::fromStdString(e.get_prop("targetname"));
+    QString mdl = QString::fromStdString(e.get_prop("model"));
+    QString lbl = QString("[%1] %2%3%4")
+                      .arg(e.id)
+                      .arg(QString::fromStdString(e.classname))
+                      .arg(tn.isEmpty() ? "" : ("  \"" + tn + "\""))
+                      .arg(mdl.isEmpty() ? "" : ("  (" + mdl + ")"));
+    if (!q.isEmpty() && !lbl.toLower().contains(q)) continue;
+    list_->addItem(lbl);
+    row_to_ent_.push_back(static_cast<int>(i));
+  }
+}
+
+// ---- MapPropertiesDialog (worldspawn) ----
+MapPropertiesDialog::MapPropertiesDialog(MapDocument *doc, QWidget *parent)
+    : QDialog(parent), doc_(doc) {
+  setWindowTitle("Свойства карты / Map Properties (worldspawn)");
+  resize(480, 340);
+  auto *lay = new QVBoxLayout(this);
+  kv_table_ = new QTableWidget(0, 2);
+  kv_table_->setHorizontalHeaderLabels({"Key", "Value"});
+  kv_table_->horizontalHeader()->setStretchLastSection(true);
+  if (doc_) {
+    for (const auto &[k, v] : doc_->world_properties) {
+      int r = kv_table_->rowCount();
+      kv_table_->insertRow(r);
+      kv_table_->setItem(r, 0, new QTableWidgetItem(QString::fromStdString(k)));
+      kv_table_->setItem(r, 1, new QTableWidgetItem(QString::fromStdString(v)));
+    }
+  }
+  lay->addWidget(kv_table_);
+  auto *btns = new QDialogButtonBox(QDialogButtonBox::Ok | QDialogButtonBox::Cancel);
+  connect(btns, &QDialogButtonBox::accepted, this, [this]() {
+    if (doc_) {
+      doc_->world_properties.clear();
+      for (int r = 0; r < kv_table_->rowCount(); ++r) {
+        auto *ki = kv_table_->item(r, 0);
+        auto *vi = kv_table_->item(r, 1);
+        if (!ki || !vi || ki->text().isEmpty()) continue;
+        std::string k = ki->text().toStdString(), v = vi->text().toStdString();
+        doc_->world_properties.emplace_back(k, v);
+        if (k == "skyname") doc_->skyname = v;
+      }
+      doc_->mark_geometry_dirty();
+      emit documentChanged();
+    }
+    accept();
+  });
+  connect(btns, &QDialogButtonBox::rejected, this, &QDialog::reject);
+  lay->addWidget(btns);
 }
 
 // ---- CheckProblemsDialog (Alt+P) ----
@@ -441,14 +649,24 @@ FaceEditDialog::FaceEditDialog(MapDocument *doc, QWidget *parent)
   align_row->addWidget(btn_af);
   ml->addLayout(align_row);
 
-  // Material field & Apply
+  // Material field, Browse... & Apply
   mat_edit_ = new QLineEdit(doc_ ? QString::fromStdString(doc_->current_material) : "");
   auto *mat_row = new QHBoxLayout();
   mat_row->addWidget(new QLabel("Texture:"));
   mat_row->addWidget(mat_edit_, 1);
+  auto *btn_browse_tex = new QPushButton("Browse...");
   auto *btn_apply = new QPushButton("Apply");
+  mat_row->addWidget(btn_browse_tex);
   mat_row->addWidget(btn_apply);
   ml->addLayout(mat_row);
+  connect(btn_browse_tex, &QPushButton::clicked, this, [this]() {
+    if (!doc_) return;
+    TextureBrowserDialog tb(doc_, mat_edit_->text().toStdString(), this);
+    if (tb.exec() == QDialog::Accepted && !tb.selected_material().empty()) {
+      mat_edit_->setText(QString::fromStdString(tb.selected_material()));
+      doc_->current_material = tb.selected_material();
+    }
+  });
 
   auto *hint = new QLabel("ЛКМ в 3D = выбрать грань (Ctrl = несколько)\nПКМ в 3D = покрасить грань текущей текстурой");
   hint->setStyleSheet("color: #9aa5b4; font-size: 10px;");

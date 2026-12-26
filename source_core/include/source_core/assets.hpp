@@ -120,6 +120,7 @@ class AssetManager {
   bool add_gma(const std::string &gma_path, std::string *err = nullptr);
 
   bool read_bytes(const std::string &rel_path, std::vector<uint8_t> &out) const;
+  std::vector<std::string> list_files(const std::string &prefix, const std::string &ext = "") const;
   bool load_vmt(const std::string &material_name, VmtMaterial &out) const;
   bool load_vtf(const std::string &texture_name, VtfImage &out) const;
   bool load_mdl(const std::string &model_path, MdlModel &out) const;

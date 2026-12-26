@@ -1050,6 +1050,43 @@ bool AssetManager::read_bytes(const std::string &rel_path, std::vector<uint8_t> 
   return false;
 }
 
+std::vector<std::string> AssetManager::list_files(const std::string &prefix,
+                                                  const std::string &ext) const {
+  std::string norm_pref = normalize_rel_path(prefix);
+  std::string norm_ext = ext;
+  std::transform(norm_ext.begin(), norm_ext.end(), norm_ext.begin(),
+                 [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+  std::vector<std::string> out;
+  auto match_ext = [&](const std::string &p) {
+    if (norm_ext.empty()) return true;
+    return p.size() >= norm_ext.size() &&
+           p.compare(p.size() - norm_ext.size(), norm_ext.size(), norm_ext) == 0;
+  };
+  for (const auto &vpk : vpks_) {
+    for (auto &f : vpk.list_files(norm_pref)) {
+      if (match_ext(f)) out.push_back(std::move(f));
+    }
+  }
+  namespace fs = std::filesystem;
+  for (const auto &dir : search_dirs_) {
+    fs::path root(dir);
+    fs::path sub = norm_pref.empty() ? root : (root / norm_pref);
+    std::error_code ec;
+    if (!fs::exists(sub, ec)) continue;
+    for (auto it = fs::recursive_directory_iterator(sub, fs::directory_options::skip_permission_denied, ec);
+         it != fs::recursive_directory_iterator(); it.increment(ec)) {
+      if (!it->is_regular_file(ec)) continue;
+      std::string rel = fs::relative(it->path(), root, ec).generic_string();
+      if (ec) continue;
+      std::string low = normalize_rel_path(rel);
+      if (match_ext(low)) out.push_back(std::move(low));
+    }
+  }
+  std::sort(out.begin(), out.end());
+  out.erase(std::unique(out.begin(), out.end()), out.end());
+  return out;
+}
+
 bool AssetManager::load_vmt(const std::string &material_name, VmtMaterial &out) const {
   std::string path = normalize_rel_path(material_name);
   if (path.rfind("materials/", 0) != 0) path = "materials/" + path;

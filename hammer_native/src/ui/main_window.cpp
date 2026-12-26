@@ -1,6 +1,7 @@
 #include "ui/main_window.hpp"
 
 #include "geom/mesh_to_brush.hpp"
+#include "ui/browsers.hpp"
 #include "ui/dialogs.hpp"
 #include "ui/icons.hpp"
 
@@ -130,6 +131,23 @@ MainWindow::MainWindow(const std::string &initial_vmf, QWidget *parent) : QMainW
   refresh_visgroups_trees();
   refresh_all_views();
   QTimer::singleShot(120, this, &MainWindow::update_texture_preview);
+
+  // Automatic 5-minute Hammer++ AutoSave timer
+  auto *autosave_timer = new QTimer(this);
+  autosave_timer->setInterval(5 * 60 * 1000);
+  connect(autosave_timer, &QTimer::timeout, this, [this]() {
+    if (doc_.modified && !doc_.file_path.empty()) {
+      std::filesystem::path p(doc_.file_path);
+      std::filesystem::path ap = p.parent_path() / (p.stem().string() + "_autosave.vmf");
+      bool was_mod = doc_.modified;
+      std::string orig_p = doc_.file_path;
+      doc_.save_vmf(ap.string());
+      doc_.file_path = orig_p;
+      doc_.modified = was_mod;
+      statusBar()->showMessage("AutoSave: " + QString::fromStdString(ap.filename().string()), 3000);
+    }
+  });
+  autosave_timer->start();
 }
 
 void MainWindow::apply_hammerpp_theme() {
@@ -176,14 +194,25 @@ QWidget *MainWindow::create_right_sidebar() {
   mat_thumb_->setFixedSize(88, 88);
   mat_thumb_->setStyleSheet("border: 1px solid #444b5a; background: #0e1014;");
   auto *tex_btns = new QVBoxLayout();
+  auto *btn_browse = new QPushButton("Browse...");
   auto *btn_apply = new QPushButton("Apply");
   auto *btn_replace = new QPushButton("Replace...");
+  tex_btns->addWidget(btn_browse);
   tex_btns->addWidget(btn_apply);
   tex_btns->addWidget(btn_replace);
   tex_btns->addStretch();
   tex_top->addWidget(mat_thumb_);
   tex_top->addLayout(tex_btns);
   tl->addLayout(tex_top);
+
+  connect(btn_browse, &QPushButton::clicked, this, [this]() {
+    TextureBrowserDialog dlg(&doc_, doc_.current_material, this);
+    if (dlg.exec() == QDialog::Accepted && !dlg.selected_material().empty()) {
+      doc_.current_material = dlg.selected_material();
+      mat_edit_->setText(QString::fromStdString(doc_.current_material));
+      update_texture_preview();
+    }
+  });
 
   mat_edit_ = new QLineEdit(QString::fromStdString(doc_.current_material));
   auto *quick_mats = new QComboBox();
@@ -438,12 +467,81 @@ void MainWindow::setup_menus() {
     QString p = QFileDialog::getOpenFileName(this, "Load Pointfile", "", "Pointfiles (*.lin *.pts)");
     if (!p.isEmpty() && doc_.load_pointfile_file(p.toStdString())) refresh_all_views();
   });
+  m_map->addAction("Свойства карты / Map Properties (worldspawn)...", this, [this]() {
+    MapPropertiesDialog dlg(&doc_, this);
+    connect(&dlg, &MapPropertiesDialog::documentChanged, this, &MainWindow::refresh_all_views);
+    dlg.exec();
+  });
+  m_map->addAction("Список энтити / Entity Report...", this, [this]() {
+    EntityReportDialog dlg(&doc_, this);
+    connect(&dlg, &EntityReportDialog::focusEntityRequested, this, [this](const source_core::Vec3 &pt) {
+      view_3d_->focus_on(pt);
+      view_top_->center_on(pt);
+      view_front_->center_on(pt);
+      view_side_->center_on(pt);
+      refresh_all_views();
+    });
+    connect(&dlg, &EntityReportDialog::documentChanged, this, [this]() {
+      refresh_visgroups_trees();
+      refresh_all_views();
+    });
+    dlg.exec();
+  });
+  auto *act_cordon = m_map->addAction("Режим Cordon / Toggle Cordon Bounds");
+  act_cordon->setCheckable(true);
+  connect(act_cordon, &QAction::toggled, this, [this](bool on) {
+    if (on && doc_.has_selection()) {
+      auto sb = doc_.selection_bounds();
+      if (sb.valid()) {
+        doc_.cordon_box = {{sb.mins.x - 256, sb.mins.y - 256, sb.mins.z - 256},
+                           {sb.maxs.x + 256, sb.maxs.y + 256, sb.maxs.z + 256}};
+      }
+    }
+    doc_.cordon_active = on;
+    doc_.mark_geometry_dirty();
+    refresh_all_views();
+  });
   m_map->addSeparator();
   m_map->addAction("Проверка проблем / Check For Problems (Alt+P)...", QKeySequence("Alt+P"), this, [this]() {
     CheckProblemsDialog(&doc_, this).exec();
   });
 
   auto *m_tools = menuBar()->addMenu("Инструменты / Tools");
+  m_tools->addAction("Браузер текстур / Texture Browser...", this, [this]() {
+    TextureBrowserDialog dlg(&doc_, doc_.current_material, this);
+    if (dlg.exec() == QDialog::Accepted && !dlg.selected_material().empty()) {
+      doc_.current_material = dlg.selected_material();
+      mat_edit_->setText(QString::fromStdString(doc_.current_material));
+      update_texture_preview();
+    }
+  });
+  m_tools->addAction("3D Браузер моделей / Model Browser (.MDL)...", this, [this]() {
+    ModelBrowserDialog dlg(&doc_, "", this);
+    if (dlg.exec() == QDialog::Accepted && !dlg.selected_model().empty()) {
+      // If a prop entity is selected, update its model; otherwise place prop_static in front of camera!
+      bool updated = false;
+      for (auto &e : doc_.entities) {
+        if (!e.is_brush_entity && e.selected) {
+          doc_.push_undo("Assign Model");
+          e.set_prop("model", dlg.selected_model());
+          updated = true;
+        }
+      }
+      if (!updated) {
+        doc_.push_undo("Place prop_static");
+        doc_.clear_selection();
+        int ei = doc_.create_point_entity("prop_static", doc_.snap_vec(doc_.cam_pos + source_core::Vec3{128, 0, -32}));
+        if (ei >= 0) {
+          doc_.entities[static_cast<size_t>(ei)].set_prop("model", dlg.selected_model());
+          doc_.entities[static_cast<size_t>(ei)].selected = true;
+        }
+      }
+      doc_.mark_geometry_dirty();
+      refresh_visgroups_trees();
+      refresh_all_views();
+    }
+  });
+  m_tools->addSeparator();
   m_tools->addAction("Трансформация / Transform (Ctrl+M)...", QKeySequence("Ctrl+M"), this,
                      &MainWindow::open_transform_dialog);
   m_tools->addAction("Отразить по X / Flip Horizontal (Ctrl+L)", QKeySequence("Ctrl+L"), this, [this]() {
@@ -882,6 +980,40 @@ void MainWindow::open_goto_coords_dialog() {
 
 void MainWindow::open_command_palette() {
   std::vector<CommandPaletteDialog::Entry> entries = {
+      {"Браузер текстур / Texture Browser", "", [this]() {
+         TextureBrowserDialog dlg(&doc_, doc_.current_material, this);
+         if (dlg.exec() == QDialog::Accepted && !dlg.selected_material().empty()) {
+           doc_.current_material = dlg.selected_material();
+           mat_edit_->setText(QString::fromStdString(doc_.current_material));
+           update_texture_preview();
+         }
+       }},
+      {"3D Браузер моделей / Model Browser (.MDL)", "", [this]() {
+         ModelBrowserDialog dlg(&doc_, "", this);
+         if (dlg.exec() == QDialog::Accepted && !dlg.selected_model().empty()) {
+           doc_.push_undo("Place prop_static");
+           int ei = doc_.create_point_entity("prop_static", doc_.snap_vec(doc_.cam_pos + source_core::Vec3{128, 0, -32}));
+           if (ei >= 0) doc_.entities[static_cast<size_t>(ei)].set_prop("model", dlg.selected_model());
+           doc_.mark_geometry_dirty();
+           refresh_visgroups_trees(); refresh_all_views();
+         }
+       }},
+      {"Entity Report (Список энтити)", "", [this]() {
+         EntityReportDialog dlg(&doc_, this);
+         connect(&dlg, &EntityReportDialog::focusEntityRequested, this, [this](const source_core::Vec3 &pt) {
+           view_3d_->focus_on(pt); view_top_->center_on(pt);
+           view_front_->center_on(pt); view_side_->center_on(pt);
+           refresh_all_views();
+         });
+         dlg.exec();
+       }},
+      {"Map Properties (worldspawn / skybox)", "", [this]() {
+         MapPropertiesDialog dlg(&doc_, this);
+         connect(&dlg, &MapPropertiesDialog::documentChanged, this, &MainWindow::refresh_all_views);
+         dlg.exec();
+       }},
+      {"Paste Special (Массив копий)", "Ctrl+Shift+V", [this]() { open_paste_special_dialog(); }},
+      {"Go to Coordinates", "Ctrl+Shift+G", [this]() { open_goto_coords_dialog(); }},
       {"Run Map / Compile", "F9", [this]() { RunMapDialog(&doc_, this).exec(); }},
       {"Check For Problems", "Alt+P", [this]() { CheckProblemsDialog(&doc_, this).exec(); }},
       {"Object Properties", "Alt+Enter", [this]() {

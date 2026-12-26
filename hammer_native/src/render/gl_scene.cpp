@@ -682,6 +682,9 @@ void GlSceneRenderer::sync_document(const MapDocument &doc) {
       push_line(diag_verts, doc.pointfile_pts[k], doc.pointfile_pts[k + 1], 1.0f, 0.15f, 0.15f, 1.0f);
     }
   }
+  if (doc.cordon_active && doc.cordon_box.valid()) {
+    push_box_wire(diag_verts, doc.cordon_box, 1.0f, 0.25f, 0.25f, 1.0f);
+  }
 
   // Assemble flat VBO (opaque first, then translucent)
   std::vector<GlVertex> flat;

@@ -6,6 +6,7 @@
 #include <QCheckBox>
 #include <QDialog>
 #include <QDoubleSpinBox>
+#include <QLabel>
 #include <QLineEdit>
 #include <QListWidget>
 #include <QPlainTextEdit>
@@ -17,7 +18,7 @@
 
 namespace hammer {
 
-// Alt+Enter: Object Properties (Class, KeyValues, Outputs I/O, VisGroup)
+// Alt+Enter: Smart FGD-Driven Object Properties (Class Info, Flags, Outputs I/O, Color/Model pickers!)
 class ObjectPropertiesDialog : public QDialog {
   Q_OBJECT
  public:
@@ -29,11 +30,46 @@ class ObjectPropertiesDialog : public QDialog {
 
  private:
   void apply_changes();
+  void rebuild_fgd_flags_and_help();
   MapDocument *doc_ = nullptr;
   int target_entity_idx_ = -1;
-  QLineEdit *cls_edit_ = nullptr;
+  QComboBox *cls_combo_ = nullptr;
+  QLabel *cls_help_ = nullptr;
   QTableWidget *kv_table_ = nullptr;
+  QListWidget *flags_list_ = nullptr;
   QTableWidget *io_table_ = nullptr;
+};
+
+// Map -> Entity Report (filterable list of all entities with Go To & Delete!)
+class EntityReportDialog : public QDialog {
+  Q_OBJECT
+ public:
+  EntityReportDialog(MapDocument *doc, QWidget *parent = nullptr);
+
+ signals:
+  void focusEntityRequested(const source_core::Vec3 &pos);
+  void documentChanged();
+
+ private:
+  void populate();
+  MapDocument *doc_ = nullptr;
+  QLineEdit *filter_edit_ = nullptr;
+  QListWidget *list_ = nullptr;
+  std::vector<int> row_to_ent_;
+};
+
+// Map -> Map Properties (worldspawn skyname, detailvbsp, etc.)
+class MapPropertiesDialog : public QDialog {
+  Q_OBJECT
+ public:
+  MapPropertiesDialog(MapDocument *doc, QWidget *parent = nullptr);
+
+ signals:
+  void documentChanged();
+
+ private:
+  MapDocument *doc_ = nullptr;
+  QTableWidget *kv_table_ = nullptr;
 };
 
 // Alt+P: Check For Problems (powered by source_core::check_map_problems)

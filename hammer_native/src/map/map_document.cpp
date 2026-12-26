@@ -144,13 +144,14 @@ void MapDocument::auto_mount_game_assets() {
       }
     }
     // Auto-load FGD files if present (garrysmod.fgd / halflife2.fgd / base.fgd)
-    for (const char *fgd_rel : {"../bin/garrysmod.fgd", "../bin/halflife2.fgd", "../bin/base.fgd"}) {
+    for (const char *fgd_rel : {"../bin/base.fgd", "../bin/halflife2.fgd", "../bin/garrysmod.fgd"}) {
       fs::path fp = r / fgd_rel;
       if (fs::exists(fp)) {
         fgd.load_file(fp.string());
       }
     }
   }
+  fgd.resolve_inheritance();
 }
 
 std::string MapDocument::classify_solid_visgroup(const BrushSolid &b, const std::string &owner_cls,
@@ -530,6 +531,14 @@ bool MapDocument::is_solid_visible(const MapSolidItem &s) const {
       if (ug.id == s.user_visgroup_id && !ug.visible) return false;
     }
   }
+  if (cordon_active && cordon_box.valid()) {
+    BBox sb = s.bounds();
+    if (sb.valid() && (sb.maxs.x < cordon_box.mins.x || sb.mins.x > cordon_box.maxs.x ||
+                       sb.maxs.y < cordon_box.mins.y || sb.mins.y > cordon_box.maxs.y ||
+                       sb.maxs.z < cordon_box.mins.z || sb.mins.z > cordon_box.maxs.z)) {
+      return false;
+    }
+  }
   return true;
 }
 
@@ -539,6 +548,13 @@ bool MapDocument::is_entity_visible(const MapEntityItem &e) const {
   if (e.user_visgroup_id > 0) {
     for (const auto &ug : user_visgroups) {
       if (ug.id == e.user_visgroup_id && !ug.visible) return false;
+    }
+  }
+  if (cordon_active && cordon_box.valid() && !e.is_brush_entity) {
+    if (e.origin.x < cordon_box.mins.x || e.origin.x > cordon_box.maxs.x ||
+        e.origin.y < cordon_box.mins.y || e.origin.y > cordon_box.maxs.y ||
+        e.origin.z < cordon_box.mins.z || e.origin.z > cordon_box.maxs.z) {
+      return false;
     }
   }
   return true;
@@ -1852,7 +1868,6 @@ int MapDocument::merge_selected_vertices() {
   avg = snap_vec(avg / static_cast<double>(cnt));
   for (auto &vh : vertex_handles) {
     if (vh.selected && !vh.is_edge_mid) {
-      Vec3 d = avg - vh.pos;
       // Move individually toward average
       if (vh.solid_index >= 0 && static_cast<size_t>(vh.solid_index) < solids.size()) {
         for (auto &sd : solids[static_cast<size_t>(vh.solid_index)].brush.sides) {

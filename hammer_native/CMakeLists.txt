@@ -51,6 +51,8 @@ add_executable(hammer_native
   src/ui/viewport_3d.cpp
   src/ui/dialogs.hpp
   src/ui/dialogs.cpp
+  src/ui/browsers.hpp
+  src/ui/browsers.cpp
   src/ui/main_window.hpp
   src/ui/main_window.cpp
 )

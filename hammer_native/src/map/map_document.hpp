@@ -275,6 +275,8 @@ class MapDocument {
   bool show_io_links = true;
   bool show_portals = false;
   bool show_pointfile = true;
+  bool cordon_active = false;
+  source_core::BBox cordon_box{{-1024, -1024, -512}, {1024, 1024, 1024}};
   bool modified = false;
   uint64_t geometry_revision = 1;
   uint64_t selection_revision = 1;
