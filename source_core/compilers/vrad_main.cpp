@@ -2,14 +2,17 @@
 #include "source_core/math.hpp"
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <cmath>
 #include <cstring>
 #include <filesystem>
+#include <fstream>
 #include <iostream>
 #include <sstream>
 #include <thread>
+#include <unordered_map>
 #include <vector>
 
 using namespace source_core;
@@ -37,10 +40,12 @@ struct Vec3f {
 struct PointLight {
   Vec3f origin;
   float r = 1, g = 1, b = 1, intensity = 200;
+  float hdr_r = 1, hdr_g = 1, hdr_b = 1, hdr_intensity = 200;
   bool is_spot = false;
   Vec3f spot_dir{0, 0, -1};
   float cos_inner = 0.85f;
   float cos_outer = 0.65f;
+  uint8_t style = 0;  // 0 = static, 1..12 = animated presets, 32..63 = switchable
 };
 
 struct EnvLight {
@@ -48,8 +53,32 @@ struct EnvLight {
   Vec3f to_sun{0.35f, 0.35f, 0.86f};
   float sun_r = 1.0f, sun_g = 0.96f, sun_b = 0.88f, sun_intensity = 350.0f;
   float amb_r = 0.55f, amb_g = 0.65f, amb_b = 0.80f, amb_intensity = 160.0f;
+  float hdr_sun_r = 1.0f, hdr_sun_g = 0.96f, hdr_sun_b = 0.88f, hdr_sun_intensity = 350.0f;
+  float hdr_amb_r = 0.55f, hdr_amb_g = 0.65f, hdr_amb_b = 0.80f, hdr_amb_intensity = 160.0f;
   float sun_spread_rad = 0.04f;
 };
+
+struct RadEntry {
+  float r = 1, g = 1, b = 1, intensity = 200;
+};
+
+void load_lights_rad(const std::string &path, std::unordered_map<std::string, RadEntry> &rad_map) {
+  std::ifstream ifs(path);
+  if (!ifs) return;
+  std::string line;
+  while (std::getline(ifs, line)) {
+    auto cpos = line.find("//");
+    if (cpos != std::string::npos) line.resize(cpos);
+    std::istringstream iss(line);
+    std::string mat;
+    float r = 0, g = 0, b = 0, inten = 0;
+    if (iss >> mat >> r >> g >> b >> inten) {
+      std::transform(mat.begin(), mat.end(), mat.begin(), ::tolower);
+      std::replace(mat.begin(), mat.end(), '\\', '/');
+      rad_map[mat] = {r / 255.0f, g / 255.0f, b / 255.0f, inten};
+    }
+  }
+}
 
 struct Tri {
   Vec3f v0, e1, e2;
@@ -257,8 +286,12 @@ void parse_lights_from_entities(const std::string &ent_text, std::vector<PointLi
   Vec3f orig{};
   float r = 255, g = 255, b = 255, intensity = 200;
   float ar = 140, ag = 165, ab = 200, aintensity = 150;
+  float hr = -1, hg = -1, hb = -1, hintensity = 1;
+  float har = -1, hag = -1, hab = -1, haintensity = 1;
+  float hdr_scale = 1.0f, amb_hdr_scale = 1.0f;
   double pitch = -50.0, yaw = 225.0, spread = 2.5;
   double inner_c = 30.0, outer_c = 45.0;
+  int style = 0;
   bool has_pitch = false;
 
   while (std::getline(iss, line)) {
@@ -267,11 +300,14 @@ void parse_lights_from_entities(const std::string &ent_text, std::vector<PointLi
       in_ent = true;
       cls.clear();
       orig = {};
-      r = g = b = 255;
-      intensity = 200;
+      r = g = b = 255; intensity = 200;
       ar = 140; ag = 165; ab = 200; aintensity = 150;
+      hr = hg = hb = -1; hintensity = 1;
+      har = hag = hab = -1; haintensity = 1;
+      hdr_scale = 1.0f; amb_hdr_scale = 1.0f;
       pitch = -50.0; yaw = 225.0; spread = 2.5;
       inner_c = 30.0; outer_c = 45.0;
+      style = 0;
       has_pitch = false;
     } else if (line == "}") {
       if (in_ent) {
@@ -285,6 +321,18 @@ void parse_lights_from_entities(const std::string &ent_text, std::vector<PointLi
           env_light.amb_g = ag / 255.0f;
           env_light.amb_b = ab / 255.0f;
           env_light.amb_intensity = aintensity;
+          // Valve spec: _lightHDR "-1 -1 -1 1" means inherit LDR values
+          bool valid_hdr_sun = (hr >= 0.0f && hg >= 0.0f && hb >= 0.0f && hintensity >= 10.0f);
+          bool valid_hdr_amb = (har >= 0.0f && hag >= 0.0f && hab >= 0.0f && haintensity >= 10.0f);
+          env_light.hdr_sun_r = valid_hdr_sun ? (hr / 255.0f) : env_light.sun_r;
+          env_light.hdr_sun_g = valid_hdr_sun ? (hg / 255.0f) : env_light.sun_g;
+          env_light.hdr_sun_b = valid_hdr_sun ? (hb / 255.0f) : env_light.sun_b;
+          env_light.hdr_sun_intensity = (valid_hdr_sun ? hintensity : env_light.sun_intensity) * hdr_scale;
+          env_light.hdr_amb_r = valid_hdr_amb ? (har / 255.0f) : env_light.amb_r;
+          env_light.hdr_amb_g = valid_hdr_amb ? (hag / 255.0f) : env_light.amb_g;
+          env_light.hdr_amb_b = valid_hdr_amb ? (hab / 255.0f) : env_light.amb_b;
+          env_light.hdr_amb_intensity = (valid_hdr_amb ? haintensity : env_light.amb_intensity) * amb_hdr_scale;
+
           env_light.sun_spread_rad = static_cast<float>(std::clamp(spread, 0.5, 15.0) * kPi / 180.0);
           double pr = pitch * kPi / 180.0;
           double yr = yaw * kPi / 180.0;
@@ -300,7 +348,13 @@ void parse_lights_from_entities(const std::string &ent_text, std::vector<PointLi
           pl.g = g / 255.0f;
           pl.b = b / 255.0f;
           pl.intensity = intensity;
+          bool valid_hdr = (hr >= 0.0f && hg >= 0.0f && hb >= 0.0f && hintensity >= 10.0f);
+          pl.hdr_r = valid_hdr ? (hr / 255.0f) : pl.r;
+          pl.hdr_g = valid_hdr ? (hg / 255.0f) : pl.g;
+          pl.hdr_b = valid_hdr ? (hb / 255.0f) : pl.b;
+          pl.hdr_intensity = (valid_hdr ? hintensity : pl.intensity) * hdr_scale;
           pl.is_spot = (cls == "light_spot");
+          pl.style = static_cast<uint8_t>(std::clamp(style, 0, 63));
           double pr = pitch * kPi / 180.0;
           double yr = yaw * kPi / 180.0;
           pl.spot_dir = Vec3f{static_cast<float>(std::cos(pr) * std::cos(yr)),
@@ -325,6 +379,11 @@ void parse_lights_from_entities(const std::string &ent_text, std::vector<PointLi
       else if (k == "origin") { std::istringstream vs(v); vs >> orig.x >> orig.y >> orig.z; }
       else if (k == "_light") { std::istringstream vs(v); vs >> r >> g >> b >> intensity; }
       else if (k == "_ambient") { std::istringstream vs(v); vs >> ar >> ag >> ab >> aintensity; }
+      else if (k == "_lightHDR") { std::istringstream vs(v); vs >> hr >> hg >> hb >> hintensity; }
+      else if (k == "_ambientHDR") { std::istringstream vs(v); vs >> har >> hag >> hab >> haintensity; }
+      else if (k == "_lightscaleHDR") { std::istringstream vs(v); vs >> hdr_scale; }
+      else if (k == "_AmbientScaleHDR") { std::istringstream vs(v); vs >> amb_hdr_scale; }
+      else if (k == "style") { std::istringstream vs(v); vs >> style; }
       else if (k == "SunSpreadAngle") { std::istringstream vs(v); vs >> spread; }
       else if (k == "_inner_cone") { std::istringstream vs(v); vs >> inner_c; }
       else if (k == "_cone") { std::istringstream vs(v); vs >> outer_c; }
@@ -369,6 +428,7 @@ bool invert_3x3(const double m[3][3], double inv[3][3]) {
 int main(int argc, char **argv) {
   auto t0 = std::chrono::steady_clock::now();
   std::string bsp_path;
+  std::string lights_rad_path;
   bool fast_rad = false;
   bool final_rad = false;
   bool write_ldr = true;
@@ -376,6 +436,7 @@ int main(int argc, char **argv) {
   bool static_prop_lighting = false;
   bool texture_shadows = false;
   bool no_ss_props = false;
+  bool enable_bumplight = true;
   int bounce_count = -1;  // -1 = auto (0 for -fast, 2 for normal, 4 for -final)
   int num_threads = std::max(1u, std::thread::hardware_concurrency());
 
@@ -383,10 +444,13 @@ int main(int argc, char **argv) {
     std::string arg = argv[i];
     if (arg == "-fast") {
       fast_rad = true;
+      enable_bumplight = false;
     } else if (arg == "-final") {
       final_rad = true;
       static_prop_lighting = true;
       texture_shadows = true;
+    } else if (arg == "-nobump") {
+      enable_bumplight = false;
     } else if (arg == "-ldr") {
       write_ldr = true;
       write_hdr = false;
@@ -404,11 +468,13 @@ int main(int argc, char **argv) {
       texture_shadows = true;
     } else if (arg == "-nossprops") {
       no_ss_props = true;
+    } else if (arg == "-lights" && i + 1 < argc) {
+      lights_rad_path = argv[++i];
     } else if (arg == "-bounce" && i + 1 < argc) {
       bounce_count = std::clamp(std::atoi(argv[++i]), 0, 16);
     } else if (arg == "-threads" && i + 1 < argc) {
       num_threads = std::max(1, std::atoi(argv[++i]));
-    } else if ((arg == "-lights" || arg == "-StaticPropSampleScale" ||
+    } else if ((arg == "-StaticPropSampleScale" ||
                 arg == "-maxdispsamplesize" || arg == "-game") &&
                i + 1 < argc) {
       ++i;  // accept standard Valve vrad options with 1 argument
@@ -636,6 +702,73 @@ int main(int argc, char **argv) {
             << " nodes, " << disp_bvh_tris << " disp tris, " << alpha_bvh_tris
             << " texture-shadow tris)\n";
 
+  // Load lights.rad emissive surface textures + standard HL2 emissive lights
+  std::unordered_map<std::string, RadEntry> rad_map;
+  if (!lights_rad_path.empty()) load_lights_rad(lights_rad_path, rad_map);
+  auto adj_rad = p.parent_path() / "lights.rad";
+  if (std::filesystem::exists(adj_rad)) load_lights_rad(adj_rad.string(), rad_map);
+  size_t rad_face_lights = 0;
+  for (size_t fi = 0; fi < faces.size(); ++fi) {
+    std::string mat = get_face_material_lower(faces[fi].texinfo);
+    if (mat.empty()) continue;
+    RadEntry re{};
+    bool is_emissive = false;
+    auto it = rad_map.find(mat);
+    if (it != rad_map.end()) {
+      re = it->second;
+      is_emissive = true;
+    } else if (mat.rfind("lights/", 0) == 0 && mat.find("off") == std::string::npos) {
+      if (mat.find("warm") != std::string::npos || mat.find("yellow") != std::string::npos) {
+        re = {1.0f, 0.88f, 0.65f, 180.0f};
+      } else if (mat.find("red") != std::string::npos) {
+        re = {1.0f, 0.25f, 0.20f, 150.0f};
+      } else if (mat.find("blue") != std::string::npos || mat.find("cool") != std::string::npos) {
+        re = {0.72f, 0.86f, 1.0f, 180.0f};
+      } else {
+        re = {0.96f, 0.96f, 1.0f, 180.0f};
+      }
+      is_emissive = true;
+    }
+    if (is_emissive && rad_face_lights < 512) {
+      PointLight pl{};
+      pl.origin = face_centers[fi] + face_normals[fi] * 6.0f;
+      pl.r = pl.hdr_r = re.r;
+      pl.g = pl.hdr_g = re.g;
+      pl.b = pl.hdr_b = re.b;
+      pl.intensity = pl.hdr_intensity = re.intensity * std::clamp(std::sqrt(std::max(16.0f, faces[fi].area)) / 32.0f, 0.5f, 2.0f);
+      pl.is_spot = true;
+      pl.spot_dir = face_normals[fi];
+      pl.cos_inner = 0.25f;
+      pl.cos_outer = -0.1f;
+      lights.push_back(pl);
+      ++rad_face_lights;
+    }
+  }
+  if (rad_face_lights > 0) {
+    std::cout << "Added " << rad_face_lights << " lights.rad emissive surface light(s)\n";
+  }
+
+  // Decide 4-basis HL2 Radiosity Normal Mapping (SURF_BUMPLIGHT = 0x0800) budget (keep <= 24 MB)
+  size_t est_base_luxels = 0;
+  for (size_t fi = 0; fi < faces.size(); ++fi) {
+    const auto &f = faces[fi];
+    if (f.texinfo >= 0 && static_cast<size_t>(f.texinfo) < texinfos.size() &&
+        (texinfos[static_cast<size_t>(f.texinfo)].flags & 0x0406) == 0) {
+      int w = std::clamp(f.lightmapTextureSizeInLuxels[0] + 1, 1, 33);
+      int h = std::clamp(f.lightmapTextureSizeInLuxels[1] + 1, 1, 33);
+      est_base_luxels += static_cast<size_t>(w * h);
+    }
+  }
+  const bool use_bumplight = enable_bumplight && (est_base_luxels * 16 <= 24u * 1024u * 1024u);
+  if (use_bumplight) {
+    for (auto &ti : texinfos) {
+      if ((ti.flags & 0x0406) == 0) {
+        ti.flags |= 0x0800;  // SURF_BUMPLIGHT
+      }
+    }
+    bsp.set_lump_vec(LUMP_TEXINFO, texinfos);
+  }
+
   // Precompute Fibonacci hemisphere directions in tangent space for smooth noise-free AO & GI!
   const int n_hemi = fast_rad ? 6 : (final_rad ? 20 : 12);
   std::vector<Vec3f> hemi_dirs;
@@ -664,232 +797,8 @@ int main(int argc, char **argv) {
     sun_dirs.push_back(d);
   }
 
-  // Per-face output storage (parallel-safe, assembled linearly after threads join)
-  struct FaceLuxels {
-    bool skip = false;
-    int w = 0, h = 0;
-    std::vector<Vec3f> rgb;
-    Vec3f avg{0, 0, 0};
-  };
-  std::vector<FaceLuxels> face_luxels(faces.size());
-
-  // Pass 1: Direct Sunlight (shadowed) + Sky Hemisphere AO + Point/Spot Lights (shadowed)
-  auto eval_direct_point = [&](const Vec3f &pos, const Vec3f &n, int fi, float &out_ao) -> Vec3f {
-    Vec3f origin = pos + n * 2.5f;
-    Vec3f col{0.04f, 0.04f, 0.05f};
-
-    // 1. Directional sunlight with BVH soft shadows (+ -textureshadows partial transmittance)
-    if (env_light.valid) {
-      float ndotsun = std::max(0.0f, n.dot(env_light.to_sun));
-      if (ndotsun > 0.01f) {
-        float lit_rays = 0.0f;
-        for (const auto &sd : sun_dirs) {
-          lit_rays += bvh.transmission(origin, sd, 1.0f, 32768.0f, fi);
-        }
-        float sun_vis = lit_rays / static_cast<float>(sun_dirs.size());
-        float sun_s = std::clamp(env_light.sun_intensity / 255.0f, 0.2f, 2.2f) * 0.90f * ndotsun * sun_vis;
-        col.x += env_light.sun_r * sun_s;
-        col.y += env_light.sun_g * sun_s;
-        col.z += env_light.sun_b * sun_s;
-      }
-
-      // 2. Hemisphere Sky Ambient Occlusion
-      Vec3f t{}, b{};
-      make_basis(n, t, b);
-      float sky_hits = 0.0f;
-      for (const auto &hd : hemi_dirs) {
-        Vec3f wd = (t * hd.x + b * hd.y + n * hd.z).norm();
-        sky_hits += bvh.transmission(origin, wd, 1.0f, 1024.0f, fi);
-      }
-      out_ao = sky_hits / static_cast<float>(hemi_dirs.size());
-      float amb_s = std::clamp(env_light.amb_intensity / 255.0f, 0.15f, 1.5f) * (0.18f + 0.55f * out_ao);
-      col.x += env_light.amb_r * amb_s;
-      col.y += env_light.amb_g * amb_s;
-      col.z += env_light.amb_b * amb_s;
-    } else {
-      out_ao = 0.7f;
-      col = {0.16f, 0.16f, 0.18f};
-    }
-
-    // 3. Local point & spot lights with BVH shadow rays (+ -textureshadows)
-    for (const auto &l : lights) {
-      Vec3f d = l.origin - origin;
-      float dist2 = d.dot(d);
-      if (dist2 > 850.0f * 850.0f) continue;
-      float dist = std::max(2.0f, std::sqrt(dist2));
-      Vec3f ldir = d * (1.0f / dist);
-      float ndotl = n.dot(ldir);
-      if (ndotl <= 0.01f) continue;
-      float spot_f = 1.0f;
-      if (l.is_spot) {
-        float cos_a = (-ldir.x * l.spot_dir.x - ldir.y * l.spot_dir.y - ldir.z * l.spot_dir.z);
-        if (cos_a < l.cos_outer) continue;
-        if (cos_a < l.cos_inner) {
-          spot_f = (cos_a - l.cos_outer) / std::max(1e-4f, l.cos_inner - l.cos_outer);
-        }
-      }
-      float vis = bvh.transmission(origin, ldir, 1.0f, dist - 4.0f, fi);
-      if (vis <= 0.01f) continue;
-      float atten = (l.intensity / 255.0f) * (14000.0f / (dist2 + 1200.0f)) * ndotl * spot_f * vis;
-      col.x += l.r * atten;
-      col.y += l.g * atten;
-      col.z += l.b * atten;
-    }
-    return col;
-  };
-
-  std::atomic<size_t> next_face{0};
-  auto pass1_worker = [&]() {
-    while (true) {
-      size_t fi = next_face.fetch_add(1);
-      if (fi >= faces.size()) break;
-      const auto &f = faces[fi];
-      auto &fl = face_luxels[fi];
-      if (f.texinfo >= 0 && static_cast<size_t>(f.texinfo) < texinfos.size() &&
-          (texinfos[static_cast<size_t>(f.texinfo)].flags & 0x0406) != 0) {
-        fl.skip = true;
-        continue;
-      }
-      fl.w = std::clamp(f.lightmapTextureSizeInLuxels[0] + 1, 1, 33);
-      fl.h = std::clamp(f.lightmapTextureSizeInLuxels[1] + 1, 1, 33);
-      fl.rgb.resize(static_cast<size_t>(fl.w * fl.h));
-
-      const Vec3f n = face_normals[fi];
-      const auto &ti = texinfos[static_cast<size_t>(f.texinfo)];
-      double plane_d = (f.planenum < planes.size()) ? static_cast<double>(planes[f.planenum].dist)
-                                                    : static_cast<double>(n.dot(face_centers[fi]));
-
-      double M[3][3] = {
-          {ti.lightmapVecs[0][0], ti.lightmapVecs[0][1], ti.lightmapVecs[0][2]},
-          {ti.lightmapVecs[1][0], ti.lightmapVecs[1][1], ti.lightmapVecs[1][2]},
-          {n.x, n.y, n.z},
-      };
-      double invM[3][3];
-      bool has_inv = invert_3x3(M, invM);
-      Vec3f bmn = face_bmin[fi], bmx = face_bmax[fi];
-      Vec3f fcen = face_centers[fi];
-
-      Vec3f sum_rgb{0, 0, 0};
-      int disp_mi = face_to_disp_mesh[fi];
-      for (int lv = 0; lv < fl.h; ++lv) {
-        for (int lu = 0; lu < fl.w; ++lu) {
-          Vec3f pos = fcen;
-          Vec3f sample_n = n;
-          if (disp_mi >= 0) {
-            // Sample curved displacement terrain position & smooth normal!
-            const auto &dm = disp_meshes[static_cast<size_t>(disp_mi)];
-            float fu = (fl.w > 1) ? static_cast<float>(lu) / static_cast<float>(fl.w - 1) : 0.5f;
-            float fv = (fl.h > 1) ? static_cast<float>(lv) / static_cast<float>(fl.h - 1) : 0.5f;
-            float gx = fu * static_cast<float>(dm.side - 1);
-            float gy = fv * static_cast<float>(dm.side - 1);
-            int ix = std::clamp(static_cast<int>(gx), 0, dm.side - 2);
-            int iy = std::clamp(static_cast<int>(gy), 0, dm.side - 2);
-            float tx = gx - static_cast<float>(ix);
-            float ty = gy - static_cast<float>(iy);
-            size_t i00 = static_cast<size_t>(iy * dm.side + ix);
-            size_t i10 = i00 + 1;
-            size_t i01 = i00 + static_cast<size_t>(dm.side);
-            size_t i11 = i01 + 1;
-            pos = (dm.pts[i00] * (1.0f - tx) + dm.pts[i10] * tx) * (1.0f - ty) +
-                  (dm.pts[i01] * (1.0f - tx) + dm.pts[i11] * tx) * ty;
-            sample_n = ((dm.norms[i00] * (1.0f - tx) + dm.norms[i10] * tx) * (1.0f - ty) +
-                        (dm.norms[i01] * (1.0f - tx) + dm.norms[i11] * tx) * ty).norm();
-          } else if (has_inv) {
-            double rhs0 = static_cast<double>(f.lightmapTextureMinsInLuxels[0] + lu) + 0.5 - ti.lightmapVecs[0][3];
-            double rhs1 = static_cast<double>(f.lightmapTextureMinsInLuxels[1] + lv) + 0.5 - ti.lightmapVecs[1][3];
-            double rhs2 = plane_d;
-            pos.x = static_cast<float>(invM[0][0] * rhs0 + invM[0][1] * rhs1 + invM[0][2] * rhs2);
-            pos.y = static_cast<float>(invM[1][0] * rhs0 + invM[1][1] * rhs1 + invM[1][2] * rhs2);
-            pos.z = static_cast<float>(invM[2][0] * rhs0 + invM[2][1] * rhs1 + invM[2][2] * rhs2);
-            // Clamp luxel sample position to face AABB so non-rectangular faces never sample inside walls
-            pos.x = std::clamp(pos.x, bmn.x, bmx.x);
-            pos.y = std::clamp(pos.y, bmn.y, bmx.y);
-            pos.z = std::clamp(pos.z, bmn.z, bmx.z);
-          }
-          float ao = 1.0f;
-          Vec3f c = eval_direct_point(pos, sample_n, static_cast<int>(fi), ao);
-          fl.rgb[static_cast<size_t>(lv * fl.w + lu)] = c;
-          sum_rgb = sum_rgb + c;
-        }
-      }
-      fl.avg = sum_rgb * (1.0f / static_cast<float>(fl.w * fl.h));
-    }
-  };
-
-  {
-    std::vector<std::thread> threads;
-    for (int t = 0; t < num_threads; ++t) threads.emplace_back(pass1_worker);
-    for (auto &th : threads) th.join();
-  }
-
-  // Multi-Bounce Radiosity Global Illumination (default: 2 bounces normal, 4 bounces -final)
-  for (int b_iter = 0; b_iter < bounce_count; ++b_iter) {
-    std::vector<Vec3f> prev_avg(faces.size());
-    for (size_t fi = 0; fi < faces.size(); ++fi) prev_avg[fi] = face_luxels[fi].avg;
-    const float bounce_gain = (b_iter == 0) ? 0.30f : 0.16f;
-    next_face.store(0);
-    auto bounce_worker = [&]() {
-      while (true) {
-        size_t fi = next_face.fetch_add(1);
-        if (fi >= faces.size()) break;
-        auto &fl = face_luxels[fi];
-        if (fl.skip) continue;
-        Vec3f n = face_normals[fi];
-        Vec3f origin = face_centers[fi] + n * 3.0f;
-        Vec3f t{}, b{};
-        make_basis(n, t, b);
-        Vec3f bounce{0, 0, 0};
-        for (const auto &hd : hemi_dirs) {
-          Vec3f wd = (t * hd.x + b * hd.y + n * hd.z).norm();
-          int hf = -1;
-          float ht = 0;
-          if (bvh.intersect(origin, wd, 2.0f, 768.0f, hf, ht, static_cast<int>(fi)) && hf >= 0) {
-            if (!face_luxels[static_cast<size_t>(hf)].skip) {
-              float w = 1.0f - (ht / 768.0f) * 0.5f;
-              bounce = bounce + prev_avg[static_cast<size_t>(hf)] * (bounce_gain * w);
-            }
-          }
-        }
-        bounce = bounce * (1.0f / static_cast<float>(hemi_dirs.size()));
-        Vec3f sum{0, 0, 0};
-        for (auto &c : fl.rgb) {
-          c = c + bounce;
-          sum = sum + c;
-        }
-        fl.avg = sum * (1.0f / static_cast<float>(fl.w * fl.h));
-      }
-    };
-    std::vector<std::thread> threads;
-    for (int t = 0; t < num_threads; ++t) threads.emplace_back(bounce_worker);
-    for (auto &th : threads) th.join();
-  }
-
-  // Pack LUMP_LIGHTING (with Source's mandatory 1-sample average ColorRGBExp32 before lightofs!)
-  std::vector<ColorRGBExp32> lightmap_data;
-  for (size_t fi = 0; fi < faces.size(); ++fi) {
-    auto &face = faces[fi];
-    const auto &fl = face_luxels[fi];
-    if (fl.skip) {
-      face.lightofs = -1;
-      continue;
-    }
-    ColorRGBExp32 avg_enc = encode_rgb_exp32(
-        std::clamp<double>(fl.avg.x, 0.02, 2.5),
-        std::clamp<double>(fl.avg.y, 0.02, 2.5),
-        std::clamp<double>(fl.avg.z, 0.02, 2.5));
-    lightmap_data.push_back(avg_enc);
-    face.lightofs = static_cast<int32_t>(lightmap_data.size() * sizeof(ColorRGBExp32));
-    for (const auto &c : fl.rgb) {
-      lightmap_data.push_back(encode_rgb_exp32(
-          std::clamp<double>(c.x, 0.02, 2.5),
-          std::clamp<double>(c.y, 0.02, 2.5),
-          std::clamp<double>(c.z, 0.02, 2.5)));
-    }
-  }
-
-  // Parse LUMP_GAME_LUMP ('sprp' v10) static props for -staticproplighting dense ambient cubes
+  // Parse LUMP_GAME_LUMP ('sprp' v10) static props once for -staticproplighting dense ambient cubes
   std::vector<std::vector<Vec3f>> leaf_prop_pts(leafs.size());
-  size_t total_static_props = 0;
   if (!no_ss_props && (static_prop_lighting || !fast_rad) &&
       bsp.lumps[LUMP_GAME_LUMP].size() >= sizeof(int32_t)) {
     const auto &gl = bsp.lumps[LUMP_GAME_LUMP];
@@ -902,25 +811,24 @@ int main(int argc, char **argv) {
       std::memcpy(&ge, gl.data() + eofs, sizeof(ge));
       if (ge.id == 0x73707270 && ge.version == 10 && ge.fileofs >= 0 &&
           static_cast<size_t>(ge.fileofs) + 12 <= gl.size()) {
-        size_t p = static_cast<size_t>(ge.fileofs);
+        size_t pos_gl = static_cast<size_t>(ge.fileofs);
         int32_t dict_n = 0;
-        std::memcpy(&dict_n, gl.data() + p, 4);
-        p += 4 + static_cast<size_t>(std::max(0, dict_n)) * 128;
-        if (p + 4 > gl.size()) break;
+        std::memcpy(&dict_n, gl.data() + pos_gl, 4);
+        pos_gl += 4 + static_cast<size_t>(std::max(0, dict_n)) * 128;
+        if (pos_gl + 4 > gl.size()) break;
         int32_t leaf_n = 0;
-        std::memcpy(&leaf_n, gl.data() + p, 4);
-        size_t leaf_arr_ofs = p + 4;
-        p += 4 + static_cast<size_t>(std::max(0, leaf_n)) * 2;
-        if (p + 4 > gl.size()) break;
+        std::memcpy(&leaf_n, gl.data() + pos_gl, 4);
+        size_t leaf_arr_ofs = pos_gl + 4;
+        pos_gl += 4 + static_cast<size_t>(std::max(0, leaf_n)) * 2;
+        if (pos_gl + 4 > gl.size()) break;
         int32_t prop_n = 0;
-        std::memcpy(&prop_n, gl.data() + p, 4);
-        p += 4;
+        std::memcpy(&prop_n, gl.data() + pos_gl, 4);
+        pos_gl += 4;
         for (int32_t pi = 0; pi < prop_n; ++pi) {
-          if (p + sizeof(BspStaticPropV10) > gl.size()) break;
+          if (pos_gl + sizeof(BspStaticPropV10) > gl.size()) break;
           BspStaticPropV10 sp{};
-          std::memcpy(&sp, gl.data() + p, sizeof(sp));
-          p += sizeof(BspStaticPropV10);
-          ++total_static_props;
+          std::memcpy(&sp, gl.data() + pos_gl, sizeof(sp));
+          pos_gl += sizeof(BspStaticPropV10);
           if (sp.leafCount > 0 &&
               leaf_arr_ofs + static_cast<size_t>(sp.firstLeaf + 1) * 2 <= gl.size()) {
             uint16_t li = 0;
@@ -935,84 +843,442 @@ int main(int argc, char **argv) {
     }
   }
 
-  // Compute real 6-directional Leaf Ambient Cubes (+ per-static-prop ambient cubes!) in parallel
-  const Vec3f cube_dirs[6] = {
-      {1, 0, 0}, {-1, 0, 0}, {0, 1, 0}, {0, -1, 0}, {0, 0, 1}, {0, 0, -1},
-  };
-  struct AmbTask {
-    Vec3f pos;
-    uint8_t qx = 128, qy = 128, qz = 128;
-  };
-  std::vector<BspLeafAmbientIndex> amb_idx(leafs.size());
-  std::vector<AmbTask> amb_tasks;
-  for (size_t i = 0; i < leafs.size(); ++i) {
-    if (i == 0 || leafs[i].cluster < 0) {
-      amb_idx[i] = {0, 0};
-      continue;
-    }
-    if (amb_tasks.size() >= 65500) {
-      amb_idx[i] = {0, 0};
-      continue;
-    }
-    amb_idx[i].firstAmbientSample = static_cast<uint16_t>(amb_tasks.size());
-    Vec3f lcen{0.5f * (leafs[i].mins[0] + leafs[i].maxs[0]),
-               0.5f * (leafs[i].mins[1] + leafs[i].maxs[1]),
-               std::min<float>(leafs[i].mins[2] + 64.0f, 0.5f * (leafs[i].mins[2] + leafs[i].maxs[2]))};
-    amb_tasks.push_back({lcen, 128, 128, 128});
+  // Solver for a complete lighting pass (LDR or true HDR) with 4-basis RNM & dynamic styles[4]
+  auto solve_lighting_pass = [&](bool hdr_mode,
+                                 std::vector<BspFace> &out_faces,
+                                 std::vector<ColorRGBExp32> &out_lm,
+                                 std::vector<BspLeafAmbientIndex> &out_amb_idx,
+                                 std::vector<BspLeafAmbientLighting> &out_amb_lit) {
+    out_faces = faces;
+    out_lm.clear();
 
-    float dx = std::max(1.0f, static_cast<float>(leafs[i].maxs[0] - leafs[i].mins[0]));
-    float dy = std::max(1.0f, static_cast<float>(leafs[i].maxs[1] - leafs[i].mins[1]));
-    float dz = std::max(1.0f, static_cast<float>(leafs[i].maxs[2] - leafs[i].mins[2]));
-    for (const auto &pp : leaf_prop_pts[i]) {
-      if (amb_tasks.size() >= 65500) break;
-      uint8_t qx = static_cast<uint8_t>(std::clamp((pp.x - leafs[i].mins[0]) / dx * 255.0f, 0.0f, 255.0f));
-      uint8_t qy = static_cast<uint8_t>(std::clamp((pp.y - leafs[i].mins[1]) / dy * 255.0f, 0.0f, 255.0f));
-      uint8_t qz = static_cast<uint8_t>(std::clamp((pp.z - leafs[i].mins[2]) / dz * 255.0f, 0.0f, 255.0f));
-      amb_tasks.push_back({pp, qx, qy, qz});
-    }
-    amb_idx[i].ambientSampleCount =
-        static_cast<uint16_t>(amb_tasks.size() - amb_idx[i].firstAmbientSample);
-  }
+    const float sun_r = hdr_mode ? env_light.hdr_sun_r : env_light.sun_r;
+    const float sun_g = hdr_mode ? env_light.hdr_sun_g : env_light.sun_g;
+    const float sun_b = hdr_mode ? env_light.hdr_sun_b : env_light.sun_b;
+    const float sun_int = hdr_mode ? env_light.hdr_sun_intensity : env_light.sun_intensity;
+    const float amb_r = hdr_mode ? env_light.hdr_amb_r : env_light.amb_r;
+    const float amb_g = hdr_mode ? env_light.hdr_amb_g : env_light.amb_g;
+    const float amb_b = hdr_mode ? env_light.hdr_amb_b : env_light.amb_b;
+    const float amb_int = hdr_mode ? env_light.hdr_amb_intensity : env_light.amb_intensity;
 
-  std::vector<BspLeafAmbientLighting> amb_lit(amb_tasks.size());
-  std::atomic<size_t> next_amb{0};
-  auto amb_worker = [&]() {
-    while (true) {
-      size_t idx = next_amb.fetch_add(1);
-      if (idx >= amb_tasks.size()) break;
-      const auto &tk = amb_tasks[idx];
-      BspLeafAmbientLighting sample{};
-      sample.x = tk.qx;
-      sample.y = tk.qy;
-      sample.z = tk.qz;
-      for (int d = 0; d < 6; ++d) {
-        float ao = 0.7f;
-        Vec3f c = eval_direct_point(tk.pos, cube_dirs[d], -1, ao);
-        sample.cube[d] = encode_rgb_exp32(
-            std::clamp<double>(c.x, 0.05, 1.8),
-            std::clamp<double>(c.y, 0.05, 1.8),
-            std::clamp<double>(c.z, 0.05, 1.8));
+    // HL2 Radiosity Normal Mapping 3-basis vectors in tangent space
+    constexpr float kBump0X = 0.81649658f, kBump0Z = 0.57735027f;
+    constexpr float kBump1X = -0.40824829f, kBump1Y = 0.70710678f, kBump1Z = 0.57735027f;
+    constexpr float kBump2X = -0.40824829f, kBump2Y = -0.70710678f, kBump2Z = 0.57735027f;
+
+    auto eval_basis_point = [&](const Vec3f &pos, const Vec3f &n, const Vec3f &tan_u,
+                                const Vec3f &tan_v, int fi, bool compute_bump,
+                                uint8_t filter_style, std::array<Vec3f, 4> &out4) {
+      Vec3f origin = pos + n * 2.5f;
+      Vec3f bvec[4] = {
+          n,
+          (tan_u * kBump0X + n * kBump0Z).norm(),
+          (tan_u * kBump1X + tan_v * kBump1Y + n * kBump1Z).norm(),
+          (tan_u * kBump2X + tan_v * kBump2Y + n * kBump2Z).norm(),
+      };
+      const int n_basis = compute_bump ? 4 : 1;
+      for (int k = 0; k < 4; ++k) out4[k] = {0, 0, 0};
+
+      if (filter_style == 0) {
+        Vec3f base_c = env_light.valid ? Vec3f{0.04f, 0.04f, 0.05f} : Vec3f{0.16f, 0.16f, 0.18f};
+        for (int k = 0; k < n_basis; ++k) out4[k] = base_c;
+
+        if (env_light.valid) {
+          float ndotsun = std::max(0.0f, n.dot(env_light.to_sun));
+          if (ndotsun > 0.01f) {
+            float lit_rays = 0.0f;
+            for (const auto &sd : sun_dirs) {
+              lit_rays += bvh.transmission(origin, sd, 1.0f, 32768.0f, fi);
+            }
+            float sun_vis = lit_rays / static_cast<float>(sun_dirs.size());
+            float sun_base = std::clamp(sun_int / 255.0f, 0.2f, 2.2f) * 0.90f * sun_vis;
+            for (int k = 0; k < n_basis; ++k) {
+              float d = std::max(0.0f, bvec[k].dot(env_light.to_sun));
+              out4[k].x += sun_r * sun_base * d;
+              out4[k].y += sun_g * sun_base * d;
+              out4[k].z += sun_b * sun_base * d;
+            }
+          }
+
+          Vec3f t{}, b{};
+          make_basis(n, t, b);
+          float sky_hits = 0.0f;
+          for (const auto &hd : hemi_dirs) {
+            Vec3f wd = (t * hd.x + b * hd.y + n * hd.z).norm();
+            sky_hits += bvh.transmission(origin, wd, 1.0f, 1024.0f, fi);
+          }
+          float ao = sky_hits / static_cast<float>(hemi_dirs.size());
+          float amb_s = std::clamp(amb_int / 255.0f, 0.15f, 1.5f) * (0.18f + 0.55f * ao);
+          for (int k = 0; k < n_basis; ++k) {
+            out4[k].x += amb_r * amb_s;
+            out4[k].y += amb_g * amb_s;
+            out4[k].z += amb_b * amb_s;
+          }
+        }
       }
-      amb_lit[idx] = sample;
+
+      // Local point & spot lights matching filter_style
+      for (const auto &l : lights) {
+        if (l.style != filter_style) continue;
+        Vec3f d = l.origin - origin;
+        float dist2 = d.dot(d);
+        if (dist2 > 850.0f * 850.0f) continue;
+        float dist = std::max(2.0f, std::sqrt(dist2));
+        Vec3f ldir = d * (1.0f / dist);
+        if (n.dot(ldir) <= 0.01f) continue;
+        float spot_f = 1.0f;
+        if (l.is_spot) {
+          float cos_a = (-ldir.x * l.spot_dir.x - ldir.y * l.spot_dir.y - ldir.z * l.spot_dir.z);
+          if (cos_a < l.cos_outer) continue;
+          if (cos_a < l.cos_inner) {
+            spot_f = (cos_a - l.cos_outer) / std::max(1e-4f, l.cos_inner - l.cos_outer);
+          }
+        }
+        float vis = bvh.transmission(origin, ldir, 1.0f, dist - 4.0f, fi);
+        if (vis <= 0.01f) continue;
+        float lr = hdr_mode ? l.hdr_r : l.r;
+        float lg = hdr_mode ? l.hdr_g : l.g;
+        float lb = hdr_mode ? l.hdr_b : l.b;
+        float li = hdr_mode ? l.hdr_intensity : l.intensity;
+        float atten_base = (li / 255.0f) * (14000.0f / (dist2 + 1200.0f)) * spot_f * vis;
+        for (int k = 0; k < n_basis; ++k) {
+          float ndl = std::max(0.0f, bvec[k].dot(ldir));
+          out4[k].x += lr * atten_base * ndl;
+          out4[k].y += lg * atten_base * ndl;
+          out4[k].z += lb * atten_base * ndl;
+        }
+      }
+    };
+
+    struct StylePage {
+      uint8_t style = 0;
+      std::array<std::vector<Vec3f>, 4> basis_rgb;
+      Vec3f avg{0, 0, 0};
+    };
+    struct FaceLuxels {
+      bool skip = false;
+      bool bumped = false;
+      int w = 0, h = 0;
+      std::vector<StylePage> pages;  // pages[0] is always style 0; up to 3 extra dynamic styles
+    };
+    std::vector<FaceLuxels> face_luxels(out_faces.size());
+
+    // Pre-collect active dynamic light styles (style > 0) for fast per-face proximity check
+    std::vector<size_t> dyn_light_indices;
+    for (size_t li = 0; li < lights.size(); ++li) {
+      if (lights[li].style > 0) dyn_light_indices.push_back(li);
+    }
+
+    std::atomic<size_t> next_face{0};
+    auto pass1_worker = [&]() {
+      while (true) {
+        size_t fi = next_face.fetch_add(1);
+        if (fi >= out_faces.size()) break;
+        const auto &f = out_faces[fi];
+        auto &fl = face_luxels[fi];
+        if (f.texinfo >= 0 && static_cast<size_t>(f.texinfo) < texinfos.size() &&
+            (texinfos[static_cast<size_t>(f.texinfo)].flags & 0x0406) != 0) {
+          fl.skip = true;
+          continue;
+        }
+        fl.w = std::clamp(f.lightmapTextureSizeInLuxels[0] + 1, 1, 33);
+        fl.h = std::clamp(f.lightmapTextureSizeInLuxels[1] + 1, 1, 33);
+        const auto &ti = texinfos[static_cast<size_t>(f.texinfo)];
+        fl.bumped = use_bumplight && ((ti.flags & 0x0800) != 0);
+        const int nb = fl.bumped ? 4 : 1;
+
+        // Discover up to 3 dynamic styles affecting this face
+        std::vector<uint8_t> face_styles = {0};
+        if (!dyn_light_indices.empty()) {
+          Vec3f bmn = face_bmin[fi], bmx = face_bmax[fi];
+          for (size_t li : dyn_light_indices) {
+            const auto &l = lights[li];
+            if (l.origin.x < bmn.x - 850.0f || l.origin.x > bmx.x + 850.0f ||
+                l.origin.y < bmn.y - 850.0f || l.origin.y > bmx.y + 850.0f ||
+                l.origin.z < bmn.z - 850.0f || l.origin.z > bmx.z + 850.0f) {
+              continue;
+            }
+            if (std::find(face_styles.begin(), face_styles.end(), l.style) == face_styles.end()) {
+              face_styles.push_back(l.style);
+              if (face_styles.size() >= 4) break;
+            }
+          }
+        }
+
+        const size_t nlux = static_cast<size_t>(fl.w * fl.h);
+        fl.pages.resize(face_styles.size());
+        for (size_t si = 0; si < face_styles.size(); ++si) {
+          fl.pages[si].style = face_styles[si];
+          for (int k = 0; k < nb; ++k) fl.pages[si].basis_rgb[k].resize(nlux);
+        }
+
+        const Vec3f n = face_normals[fi];
+        // Tangent basis from textureVecs[0..1] orthogonalized against N
+        Vec3f s_ax{ti.textureVecs[0][0], ti.textureVecs[0][1], ti.textureVecs[0][2]};
+        Vec3f t_ax{ti.textureVecs[1][0], ti.textureVecs[1][1], ti.textureVecs[1][2]};
+        Vec3f tan_u = (s_ax - n * s_ax.dot(n));
+        if (tan_u.len() < 1e-4f) {
+          Vec3f dummy_b{};
+          make_basis(n, tan_u, dummy_b);
+        } else {
+          tan_u = tan_u.norm();
+        }
+        Vec3f tan_v = n.cross(tan_u).norm();
+        if (tan_v.dot(t_ax) < 0.0f) tan_v = tan_v * -1.0f;
+
+        double plane_d = (f.planenum < planes.size()) ? static_cast<double>(planes[f.planenum].dist)
+                                                      : static_cast<double>(n.dot(face_centers[fi]));
+        double M[3][3] = {
+            {ti.lightmapVecs[0][0], ti.lightmapVecs[0][1], ti.lightmapVecs[0][2]},
+            {ti.lightmapVecs[1][0], ti.lightmapVecs[1][1], ti.lightmapVecs[1][2]},
+            {n.x, n.y, n.z},
+        };
+        double invM[3][3];
+        bool has_inv = invert_3x3(M, invM);
+        Vec3f bmn = face_bmin[fi], bmx = face_bmax[fi];
+        Vec3f fcen = face_centers[fi];
+        int disp_mi = face_to_disp_mesh[fi];
+
+        std::vector<Vec3f> sum_rgb(face_styles.size(), {0, 0, 0});
+        for (int lv = 0; lv < fl.h; ++lv) {
+          for (int lu = 0; lu < fl.w; ++lu) {
+            Vec3f pos = fcen;
+            Vec3f sample_n = n;
+            if (disp_mi >= 0) {
+              const auto &dm = disp_meshes[static_cast<size_t>(disp_mi)];
+              float fu = (fl.w > 1) ? static_cast<float>(lu) / static_cast<float>(fl.w - 1) : 0.5f;
+              float fv = (fl.h > 1) ? static_cast<float>(lv) / static_cast<float>(fl.h - 1) : 0.5f;
+              float gx = fu * static_cast<float>(dm.side - 1);
+              float gy = fv * static_cast<float>(dm.side - 1);
+              int ix = std::clamp(static_cast<int>(gx), 0, dm.side - 2);
+              int iy = std::clamp(static_cast<int>(gy), 0, dm.side - 2);
+              float tx = gx - static_cast<float>(ix);
+              float ty = gy - static_cast<float>(iy);
+              size_t i00 = static_cast<size_t>(iy * dm.side + ix);
+              size_t i10 = i00 + 1;
+              size_t i01 = i00 + static_cast<size_t>(dm.side);
+              size_t i11 = i01 + 1;
+              pos = (dm.pts[i00] * (1.0f - tx) + dm.pts[i10] * tx) * (1.0f - ty) +
+                    (dm.pts[i01] * (1.0f - tx) + dm.pts[i11] * tx) * ty;
+              sample_n = ((dm.norms[i00] * (1.0f - tx) + dm.norms[i10] * tx) * (1.0f - ty) +
+                          (dm.norms[i01] * (1.0f - tx) + dm.norms[i11] * tx) * ty).norm();
+            } else if (has_inv) {
+              double rhs0 = static_cast<double>(f.lightmapTextureMinsInLuxels[0] + lu) + 0.5 - ti.lightmapVecs[0][3];
+              double rhs1 = static_cast<double>(f.lightmapTextureMinsInLuxels[1] + lv) + 0.5 - ti.lightmapVecs[1][3];
+              double rhs2 = plane_d;
+              pos.x = static_cast<float>(invM[0][0] * rhs0 + invM[0][1] * rhs1 + invM[0][2] * rhs2);
+              pos.y = static_cast<float>(invM[1][0] * rhs0 + invM[1][1] * rhs1 + invM[1][2] * rhs2);
+              pos.z = static_cast<float>(invM[2][0] * rhs0 + invM[2][1] * rhs1 + invM[2][2] * rhs2);
+              pos.x = std::clamp(pos.x, bmn.x, bmx.x);
+              pos.y = std::clamp(pos.y, bmn.y, bmx.y);
+              pos.z = std::clamp(pos.z, bmn.z, bmx.z);
+            }
+            size_t lidx = static_cast<size_t>(lv * fl.w + lu);
+            for (size_t si = 0; si < face_styles.size(); ++si) {
+              std::array<Vec3f, 4> c4;
+              eval_basis_point(pos, sample_n, tan_u, tan_v, static_cast<int>(fi), fl.bumped,
+                               face_styles[si], c4);
+              for (int k = 0; k < nb; ++k) fl.pages[si].basis_rgb[k][lidx] = c4[k];
+              sum_rgb[si] = sum_rgb[si] + c4[0];
+            }
+          }
+        }
+        for (size_t si = 0; si < face_styles.size(); ++si) {
+          fl.pages[si].avg = sum_rgb[si] * (1.0f / static_cast<float>(nlux));
+        }
+      }
+    };
+    {
+      std::vector<std::thread> threads;
+      for (int t = 0; t < num_threads; ++t) threads.emplace_back(pass1_worker);
+      for (auto &th : threads) th.join();
+    }
+
+    // Multi-Bounce Radiosity Global Illumination (style 0, applied across all bump bases)
+    for (int b_iter = 0; b_iter < bounce_count; ++b_iter) {
+      std::vector<Vec3f> prev_avg(out_faces.size());
+      for (size_t fi = 0; fi < out_faces.size(); ++fi) {
+        if (!face_luxels[fi].skip && !face_luxels[fi].pages.empty()) {
+          prev_avg[fi] = face_luxels[fi].pages[0].avg;
+        }
+      }
+      const float bounce_gain = (b_iter == 0) ? 0.30f : 0.16f;
+      next_face.store(0);
+      auto bounce_worker = [&]() {
+        while (true) {
+          size_t fi = next_face.fetch_add(1);
+          if (fi >= out_faces.size()) break;
+          auto &fl = face_luxels[fi];
+          if (fl.skip || fl.pages.empty()) continue;
+          Vec3f n = face_normals[fi];
+          Vec3f origin = face_centers[fi] + n * 3.0f;
+          Vec3f t{}, b{};
+          make_basis(n, t, b);
+          Vec3f bounce{0, 0, 0};
+          for (const auto &hd : hemi_dirs) {
+            Vec3f wd = (t * hd.x + b * hd.y + n * hd.z).norm();
+            int hf = -1;
+            float ht = 0;
+            if (bvh.intersect(origin, wd, 2.0f, 768.0f, hf, ht, static_cast<int>(fi)) && hf >= 0) {
+              if (!face_luxels[static_cast<size_t>(hf)].skip) {
+                float w = 1.0f - (ht / 768.0f) * 0.5f;
+                bounce = bounce + prev_avg[static_cast<size_t>(hf)] * (bounce_gain * w);
+              }
+            }
+          }
+          bounce = bounce * (1.0f / static_cast<float>(hemi_dirs.size()));
+          const int nb = fl.bumped ? 4 : 1;
+          for (int k = 0; k < nb; ++k) {
+            for (auto &c : fl.pages[0].basis_rgb[k]) c = c + bounce;
+          }
+          fl.pages[0].avg = fl.pages[0].avg + bounce;
+        }
+      };
+      std::vector<std::thread> threads;
+      for (int t = 0; t < num_threads; ++t) threads.emplace_back(bounce_worker);
+      for (auto &th : threads) th.join();
+    }
+
+    // Pack LUMP_LIGHTING (Valve format: reverse-order style averages BEFORE lightofs,
+    // followed by 1 or 4 bump pages per active style!)
+    const double max_clamp = hdr_mode ? 8.0 : 2.5;
+    for (size_t fi = 0; fi < out_faces.size(); ++fi) {
+      auto &face = out_faces[fi];
+      const auto &fl = face_luxels[fi];
+      if (fl.skip || fl.pages.empty()) {
+        face.lightofs = -1;
+        face.styles[0] = 255; face.styles[1] = 255; face.styles[2] = 255; face.styles[3] = 255;
+        continue;
+      }
+      // Keep style 0 + only dynamic styles with non-zero energy
+      std::vector<size_t> active_pages = {0};
+      for (size_t si = 1; si < fl.pages.size(); ++si) {
+        if (fl.pages[si].avg.x + fl.pages[si].avg.y + fl.pages[si].avg.z > 0.005f) {
+          active_pages.push_back(si);
+        }
+      }
+      for (int k = 0; k < 4; ++k) {
+        face.styles[k] = (static_cast<size_t>(k) < active_pages.size())
+                             ? fl.pages[active_pages[static_cast<size_t>(k)]].style
+                             : 255;
+      }
+      // Pre-lightofs average samples in reverse style order (matches Source BSP v20 spec!)
+      for (int k = static_cast<int>(active_pages.size()) - 1; k >= 0; --k) {
+        const auto &pg = fl.pages[active_pages[static_cast<size_t>(k)]];
+        double floor_c = (k == 0) ? 0.02 : 0.0;
+        out_lm.push_back(encode_rgb_exp32(
+            std::clamp<double>(pg.avg.x, floor_c, max_clamp),
+            std::clamp<double>(pg.avg.y, floor_c, max_clamp),
+            std::clamp<double>(pg.avg.z, floor_c, max_clamp)));
+      }
+      face.lightofs = static_cast<int32_t>(out_lm.size() * sizeof(ColorRGBExp32));
+      const int nb = fl.bumped ? 4 : 1;
+      for (size_t idx_p = 0; idx_p < active_pages.size(); ++idx_p) {
+        const auto &pg = fl.pages[active_pages[idx_p]];
+        double floor_c = (idx_p == 0) ? 0.02 : 0.0;
+        for (int bk = 0; bk < nb; ++bk) {
+          for (const auto &c : pg.basis_rgb[bk]) {
+            out_lm.push_back(encode_rgb_exp32(
+                std::clamp<double>(c.x, floor_c, max_clamp),
+                std::clamp<double>(c.y, floor_c, max_clamp),
+                std::clamp<double>(c.z, floor_c, max_clamp)));
+          }
+        }
+      }
+    }
+
+    // Compute 6-directional Leaf Ambient Cubes (+ per-static-prop cubes!) in parallel
+    const Vec3f cube_dirs[6] = {
+        {1, 0, 0}, {-1, 0, 0}, {0, 1, 0}, {0, -1, 0}, {0, 0, 1}, {0, 0, -1},
+    };
+    struct AmbTask {
+      Vec3f pos;
+      uint8_t qx = 128, qy = 128, qz = 128;
+    };
+    out_amb_idx.assign(leafs.size(), {0, 0});
+    std::vector<AmbTask> amb_tasks;
+    for (size_t i = 0; i < leafs.size(); ++i) {
+      if (i == 0 || leafs[i].cluster < 0 || amb_tasks.size() >= 65500) continue;
+      out_amb_idx[i].firstAmbientSample = static_cast<uint16_t>(amb_tasks.size());
+      Vec3f lcen{0.5f * (leafs[i].mins[0] + leafs[i].maxs[0]),
+                 0.5f * (leafs[i].mins[1] + leafs[i].maxs[1]),
+                 std::min<float>(leafs[i].mins[2] + 64.0f, 0.5f * (leafs[i].mins[2] + leafs[i].maxs[2]))};
+      amb_tasks.push_back({lcen, 128, 128, 128});
+
+      float dx = std::max(1.0f, static_cast<float>(leafs[i].maxs[0] - leafs[i].mins[0]));
+      float dy = std::max(1.0f, static_cast<float>(leafs[i].maxs[1] - leafs[i].mins[1]));
+      float dz = std::max(1.0f, static_cast<float>(leafs[i].maxs[2] - leafs[i].mins[2]));
+      for (const auto &pp : leaf_prop_pts[i]) {
+        if (amb_tasks.size() >= 65500) break;
+        uint8_t qx = static_cast<uint8_t>(std::clamp((pp.x - leafs[i].mins[0]) / dx * 255.0f, 0.0f, 255.0f));
+        uint8_t qy = static_cast<uint8_t>(std::clamp((pp.y - leafs[i].mins[1]) / dy * 255.0f, 0.0f, 255.0f));
+        uint8_t qz = static_cast<uint8_t>(std::clamp((pp.z - leafs[i].mins[2]) / dz * 255.0f, 0.0f, 255.0f));
+        amb_tasks.push_back({pp, qx, qy, qz});
+      }
+      out_amb_idx[i].ambientSampleCount =
+          static_cast<uint16_t>(amb_tasks.size() - out_amb_idx[i].firstAmbientSample);
+    }
+
+    out_amb_lit.resize(amb_tasks.size());
+    std::atomic<size_t> next_amb{0};
+    auto amb_worker = [&]() {
+      while (true) {
+        size_t idx = next_amb.fetch_add(1);
+        if (idx >= amb_tasks.size()) break;
+        const auto &tk = amb_tasks[idx];
+        BspLeafAmbientLighting sample{};
+        sample.x = tk.qx;
+        sample.y = tk.qy;
+        sample.z = tk.qz;
+        for (int d = 0; d < 6; ++d) {
+          std::array<Vec3f, 4> c4;
+          Vec3f tu{}, tv{};
+          make_basis(cube_dirs[d], tu, tv);
+          eval_basis_point(tk.pos, cube_dirs[d], tu, tv, -1, false, 0, c4);
+          sample.cube[d] = encode_rgb_exp32(
+              std::clamp<double>(c4[0].x, 0.05, hdr_mode ? 4.0 : 1.8),
+              std::clamp<double>(c4[0].y, 0.05, hdr_mode ? 4.0 : 1.8),
+              std::clamp<double>(c4[0].z, 0.05, hdr_mode ? 4.0 : 1.8));
+        }
+        out_amb_lit[idx] = sample;
+      }
+    };
+    {
+      std::vector<std::thread> threads;
+      for (int t = 0; t < num_threads; ++t) threads.emplace_back(amb_worker);
+      for (auto &th : threads) th.join();
     }
   };
-  {
-    std::vector<std::thread> threads;
-    for (int t = 0; t < num_threads; ++t) threads.emplace_back(amb_worker);
-    for (auto &th : threads) th.join();
-  }
 
+  size_t reported_luxels = 0;
+  size_t reported_amb = 0;
   if (write_ldr) {
-    bsp.set_lump_vec(LUMP_FACES, faces);
-    bsp.set_lump_vec(LUMP_LIGHTING, lightmap_data);
-    bsp.set_lump_vec(LUMP_LEAF_AMBIENT_INDEX, amb_idx);
-    bsp.set_lump_vec(LUMP_LEAF_AMBIENT_LIGHTING, amb_lit);
+    std::vector<BspFace> ldr_faces;
+    std::vector<ColorRGBExp32> ldr_lm;
+    std::vector<BspLeafAmbientIndex> ldr_ai;
+    std::vector<BspLeafAmbientLighting> ldr_al;
+    solve_lighting_pass(false, ldr_faces, ldr_lm, ldr_ai, ldr_al);
+    reported_luxels = ldr_lm.size();
+    reported_amb = ldr_al.size();
+    bsp.set_lump_vec(LUMP_FACES, ldr_faces);
+    bsp.set_lump_vec(LUMP_LIGHTING, ldr_lm);
+    bsp.set_lump_vec(LUMP_LEAF_AMBIENT_INDEX, ldr_ai);
+    bsp.set_lump_vec(LUMP_LEAF_AMBIENT_LIGHTING, ldr_al);
   }
   if (write_hdr) {
-    bsp.set_lump_vec(LUMP_FACES_HDR, faces);
-    bsp.set_lump_vec(LUMP_LIGHTING_HDR, lightmap_data);
-    bsp.set_lump_vec(LUMP_LEAF_AMBIENT_INDEX_HDR, amb_idx);
-    bsp.set_lump_vec(LUMP_LEAF_AMBIENT_LIGHTING_HDR, amb_lit);
+    std::vector<BspFace> hdr_faces;
+    std::vector<ColorRGBExp32> hdr_lm;
+    std::vector<BspLeafAmbientIndex> hdr_ai;
+    std::vector<BspLeafAmbientLighting> hdr_al;
+    solve_lighting_pass(true, hdr_faces, hdr_lm, hdr_ai, hdr_al);
+    if (reported_luxels == 0) {
+      reported_luxels = hdr_lm.size();
+      reported_amb = hdr_al.size();
+    }
+    bsp.set_lump_vec(LUMP_FACES_HDR, hdr_faces);
+    bsp.set_lump_vec(LUMP_LIGHTING_HDR, hdr_lm);
+    bsp.set_lump_vec(LUMP_LEAF_AMBIENT_INDEX_HDR, hdr_ai);
+    bsp.set_lump_vec(LUMP_LEAF_AMBIENT_LIGHTING_HDR, hdr_al);
   } else {
     bsp.lumps[LUMP_FACES_HDR].clear();
     bsp.lumps[LUMP_LIGHTING_HDR].clear();
@@ -1028,7 +1294,8 @@ int main(int argc, char **argv) {
   auto elapsed = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
   std::cout << "Lit " << faces.size() << " face(s) using " << lights.size() << " local light(s)"
             << (env_light.valid ? " + light_environment" : "")
-            << " (" << lightmap_data.size() << " luxels, " << amb_lit.size() << " leaf ambient cubes)\n";
+            << (use_bumplight ? " [4-basis RNM]" : " [1-basis]")
+            << " (" << reported_luxels << " samples, " << reported_amb << " leaf ambient cubes)\n";
   std::cout << "Writing " << p.string() << "\n";
   std::cout << elapsed << " seconds elapsed\n";
   return 0;

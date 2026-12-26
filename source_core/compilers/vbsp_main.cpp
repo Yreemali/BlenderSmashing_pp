@@ -167,20 +167,29 @@ bool detect_leak_and_write_pointfile(const std::vector<BrushSolid> &world_brushe
 int main(int argc, char **argv) {
   std::string vmf_path;
   std::string pak_donor_bsp;
+  bool only_ents = false;
+  bool no_cull_hidden = false;
   for (int i = 1; i < argc; ++i) {
     std::string arg = argv[i];
     if (arg == "-pakbsp" && i + 1 < argc) {
       pak_donor_bsp = argv[++i];
+    } else if (arg == "-onlyents") {
+      only_ents = true;
+    } else if (arg == "-nocullhidden") {
+      no_cull_hidden = true;
+    } else if (arg == "-game" && i + 1 < argc) {
+      ++i;
     } else if (!arg.empty() && arg[0] != '-') {
       vmf_path = arg;
     }
   }
   if (vmf_path.empty()) {
-    std::cerr << "Usage: vbsp [options] <map.vmf>\n";
+    std::cerr << "Usage: vbsp [-onlyents] [-game <dir>] [-pakbsp <donor.bsp>] <map.vmf>\n";
     return 1;
   }
 
-  std::cout << "Valve Software - vbsp (Hammer++ Linux Native)\n";
+  std::cout << "Valve Software - vbsp (Hammer++ Linux Native)"
+            << (only_ents ? " [-onlyents]" : "") << "\n";
   std::cout << "Loading " << vmf_path << "...\n";
 
   std::string err;
@@ -188,6 +197,179 @@ int main(int argc, char **argv) {
   if (!err.empty() || doc.blocks.empty()) {
     std::cerr << "Error loading VMF: " << err << "\n";
     return 1;
+  }
+
+  // Fast -onlyents mode: update LUMP_ENTITIES in an existing BSP without recompiling geometry/VIS/RAD
+  if (only_ents) {
+    std::filesystem::path bsp_p(vmf_path);
+    bsp_p.replace_extension(".bsp");
+    BspFile bsp;
+    if (!bsp.load(bsp_p.string(), &err)) {
+      std::cerr << "Error loading existing BSP for -onlyents: " << err << "\n";
+      return 1;
+    }
+    std::ostringstream ent_lump;
+    auto emit_kv = [&](const VmfBlock &blk, const std::string &override_model = "") {
+      ent_lump << "{\n";
+      bool wrote_model = false;
+      for (const auto &p : blk.properties) {
+        if (p.key == "id") continue;
+        if (p.key == "model" && !override_model.empty()) {
+          ent_lump << "\"model\" \"" << override_model << "\"\n";
+          wrote_model = true;
+        } else {
+          ent_lump << '"' << p.key << "\" \"" << p.value << "\"\n";
+        }
+      }
+      if (!override_model.empty() && !wrote_model) {
+        ent_lump << "\"model\" \"" << override_model << "\"\n";
+      }
+      if (const auto *conns = blk.find_child("connections")) {
+        for (const auto &cp : conns->properties) {
+          ent_lump << '"' << cp.key << "\" \"" << cp.value << "\"\n";
+        }
+      }
+      ent_lump << "}\n";
+    };
+    if (const auto *world = doc.find_block("world")) emit_kv(*world);
+    int sub_idx = 0;
+    for (const auto *ent : doc.find_blocks("entity")) {
+      std::string ecls;
+      if (auto cls_p = ent->get_property("classname")) {
+        ecls = *cls_p;
+        std::transform(ecls.begin(), ecls.end(), ecls.begin(), ::tolower);
+      }
+      if (ecls == "func_detail" || ecls == "func_viscluster" || ecls == "func_instance" ||
+          ecls == "func_areaportal" || ecls == "func_occluder" || ecls == "env_cubemap" ||
+          ecls == "info_overlay" || ecls == "prop_static" ||
+          ecls == "info_lighting" || ecls == "func_detail_blocker") {
+        continue;
+      }
+      auto solids = ent->find_children("solid");
+      if (!solids.empty()) {
+        ++sub_idx;
+        emit_kv(*ent, "*" + std::to_string(sub_idx));
+      } else {
+        emit_kv(*ent);
+      }
+    }
+    std::string ent_str = ent_lump.str();
+    ent_str.push_back('\0');
+    bsp.lumps[LUMP_ENTITIES].assign(ent_str.begin(), ent_str.end());
+    if (!bsp.save(bsp_p.string(), &err)) {
+      std::cerr << "Error saving BSP (-onlyents): " << err << "\n";
+      return 1;
+    }
+    std::cout << "Updated LUMP_ENTITIES (" << ent_str.size() << " bytes) in " << bsp_p.string() << "\n";
+    return 0;
+  }
+
+  // Expand func_instance blocks (recursive VMF inclusion with origin translation & $fixup replacement)
+  {
+    std::filesystem::path base_dir = std::filesystem::path(vmf_path).parent_path();
+    std::vector<VmfBlock> extra_world_solids;
+    std::vector<VmfBlock> extra_entities;
+    int inst_expanded = 0;
+    for (const auto *ent : doc.find_blocks("entity")) {
+      auto cls_p = ent->get_property("classname");
+      if (!cls_p) continue;
+      std::string ecls = *cls_p;
+      std::transform(ecls.begin(), ecls.end(), ecls.begin(), ::tolower);
+      if (ecls != "func_instance") continue;
+      auto file_p = ent->get_property("file");
+      if (!file_p || file_p->empty()) continue;
+      std::string rel = *file_p;
+      std::replace(rel.begin(), rel.end(), '\\', '/');
+      std::filesystem::path ipath = base_dir / rel;
+      if (!std::filesystem::exists(ipath)) ipath.replace_extension(".vmf");
+      if (!std::filesystem::exists(ipath)) continue;
+      std::string ierr;
+      VmfDocument idoc = VmfDocument::load_file(ipath.string(), &ierr);
+      if (!ierr.empty() || idoc.blocks.empty()) continue;
+
+      Vec3 ioff{0, 0, 0};
+      if (auto op = ent->get_property("origin")) {
+        std::istringstream iss(*op);
+        iss >> ioff.x >> ioff.y >> ioff.z;
+      }
+      std::vector<std::pair<std::string, std::string>> fixups;
+      for (const auto &p : ent->properties) {
+        if (p.key.rfind("replace", 0) == 0) {
+          auto sp = p.value.find(' ');
+          if (sp != std::string::npos) {
+            fixups.emplace_back(p.value.substr(0, sp), p.value.substr(sp + 1));
+          }
+        }
+      }
+      auto apply_fixups = [&](std::string &val) {
+        for (const auto &[k, v] : fixups) {
+          size_t pos = 0;
+          while ((pos = val.find(k, pos)) != std::string::npos) {
+            val.replace(pos, k.size(), v);
+            pos += v.size();
+          }
+        }
+      };
+      auto translate_plane_str = [&](std::string &val) {
+        std::string clean = val;
+        for (char &ch : clean) if (ch == '(' || ch == ')') ch = ' ';
+        std::istringstream iss(clean);
+        double x1, y1, z1, x2, y2, z2, x3, y3, z3;
+        if (iss >> x1 >> y1 >> z1 >> x2 >> y2 >> z2 >> x3 >> y3 >> z3) {
+          std::ostringstream oss;
+          oss << "(" << (x1 + ioff.x) << " " << (y1 + ioff.y) << " " << (z1 + ioff.z) << ") "
+              << "(" << (x2 + ioff.x) << " " << (y2 + ioff.y) << " " << (z2 + ioff.z) << ") "
+              << "(" << (x3 + ioff.x) << " " << (y3 + ioff.y) << " " << (z3 + ioff.z) << ")";
+          val = oss.str();
+        }
+      };
+      auto translate_solid = [&](VmfBlock sblk) {
+        for (auto &ch : sblk.children) {
+          if (ch.name == "side") {
+            for (auto &p : ch.properties) {
+              if (p.key == "plane") translate_plane_str(p.value);
+              else apply_fixups(p.value);
+            }
+          }
+        }
+        return sblk;
+      };
+      if (const auto *iw = idoc.find_block("world")) {
+        for (const auto *sb : iw->find_children("solid")) {
+          extra_world_solids.push_back(translate_solid(*sb));
+        }
+      }
+      for (const auto *ie : idoc.find_blocks("entity")) {
+        VmfBlock ec = *ie;
+        for (auto &p : ec.properties) {
+          apply_fixups(p.value);
+          if (p.key == "origin") {
+            Vec3 eo{0, 0, 0};
+            std::istringstream iss(p.value);
+            if (iss >> eo.x >> eo.y >> eo.z) {
+              std::ostringstream oss;
+              oss << (eo.x + ioff.x) << " " << (eo.y + ioff.y) << " " << (eo.z + ioff.z);
+              p.value = oss.str();
+            }
+          }
+        }
+        for (auto &ch : ec.children) {
+          if (ch.name == "solid") ch = translate_solid(ch);
+        }
+        extra_entities.push_back(std::move(ec));
+      }
+      ++inst_expanded;
+    }
+    if (inst_expanded > 0) {
+      for (auto &b : doc.blocks) {
+        if (b.name == "world") {
+          for (auto &s : extra_world_solids) b.children.push_back(std::move(s));
+          break;
+        }
+      }
+      for (auto &e : extra_entities) doc.blocks.push_back(std::move(e));
+      std::cout << "Expanded " << inst_expanded << " func_instance(s)\n";
+    }
   }
 
   std::vector<BrushSolid> world_brushes;
@@ -584,7 +766,37 @@ int main(int argc, char **argv) {
   // Edge 0 is reserved in Valve BSP format
   edges.push_back({{0, 0}});
 
+  struct PendingWorldSolid {
+    BrushSolid solid;
+    const VmfBlock *sblk = nullptr;
+    bool is_structural = true;
+    bool is_opaque_occluder = false;
+    BBox box;
+  };
+  std::vector<PendingWorldSolid> pending_world;
   BBox world_bounds;
+
+  auto classify_opaque_occluder = [&](const BrushSolid &solid, const VmfBlock *sblk) -> bool {
+    if (is_hint_or_skip_brush(solid)) return false;
+    if (sblk != nullptr) {
+      for (const auto *sd : sblk->find_children("side")) {
+        if (sd->find_child("dispinfo") != nullptr) return false;
+      }
+    }
+    for (const auto &s : solid.sides) {
+      std::string ml = s.material;
+      std::transform(ml.begin(), ml.end(), ml.begin(), ::tolower);
+      if (ml.find("water") != std::string::npos || ml.find("glass") != std::string::npos ||
+          ml.find("window") != std::string::npos || ml.find("grate") != std::string::npos ||
+          ml.find("fence") != std::string::npos || ml.find("trigger") != std::string::npos ||
+          ml.find("clip") != std::string::npos || ml.find("areaportal") != std::string::npos ||
+          ml.find("occluder") != std::string::npos || ml.find("invisible") != std::string::npos) {
+        return false;
+      }
+    }
+    return true;
+  };
+
   if (const auto *world = doc.find_block("world")) {
     for (const auto *sblk : world->find_children("solid")) {
       BrushSolid solid;
@@ -597,12 +809,10 @@ int main(int argc, char **argv) {
         world_bounds.expand(sb.mins);
         world_bounds.expand(sb.maxs);
       }
-      add_brush(solid, true, sblk, nullptr);
-      world_brushes.push_back(std::move(solid));
+      bool opq = classify_opaque_occluder(solid, sblk);
+      pending_world.push_back({std::move(solid), sblk, true, opq, sb});
     }
   }
-
-  // First pass over entities: merge compile-time world brush entities (func_detail) into world BEFORE submodels!
   for (const auto *ent : doc.find_blocks("entity")) {
     std::string ecls;
     if (auto cls_p = ent->get_property("classname")) {
@@ -613,10 +823,108 @@ int main(int argc, char **argv) {
       for (const auto *sblk : ent->find_children("solid")) {
         BrushSolid solid;
         if (BrushSolid::from_vmf(*sblk, solid)) {
-          add_brush(solid, true, sblk, nullptr);
+          BBox sb = solid.bounds();
+          bool opq = classify_opaque_occluder(solid, sblk);
+          pending_world.push_back({std::move(solid), sblk, false, opq, sb});
         }
       }
     }
+  }
+
+  // Spatial XY grid (256 HU cells) for fast O(1) hidden interior face culling (FillOutside-style)
+  std::unordered_map<int64_t, std::vector<size_t>> occluder_grid;
+  auto grid_key = [](int gx, int gy) -> int64_t {
+    return (static_cast<int64_t>(gx) << 32) ^ static_cast<uint32_t>(gy);
+  };
+  if (!no_cull_hidden) {
+    for (size_t idx = 0; idx < pending_world.size(); ++idx) {
+      if (!pending_world[idx].is_opaque_occluder || !pending_world[idx].box.valid()) continue;
+      const BBox &b = pending_world[idx].box;
+      int x0 = static_cast<int>(std::floor(b.mins.x / 256.0));
+      int x1 = static_cast<int>(std::floor(b.maxs.x / 256.0));
+      int y0 = static_cast<int>(std::floor(b.mins.y / 256.0));
+      int y1 = static_cast<int>(std::floor(b.maxs.y / 256.0));
+      if ((x1 - x0 + 1) * (y1 - y0 + 1) > 64) continue;  // skip giant map-wide sky slabs from grid
+      for (int gx = x0; gx <= x1; ++gx) {
+        for (int gy = y0; gy <= y1; ++gy) {
+          occluder_grid[grid_key(gx, gy)].push_back(idx);
+        }
+      }
+    }
+  }
+
+  size_t culled_hidden_faces = 0;
+  auto is_face_buried = [&](size_t self_idx, const BrushSide &s) -> bool {
+    if (no_cull_hidden || s.winding.size() < 3) return false;
+    Vec3 cen{};
+    for (const auto &pt : s.winding.pts) cen += pt;
+    cen = cen / static_cast<double>(s.winding.pts.size());
+    Vec3 out_cen = cen + s.plane.normal * 0.5;
+    // 1. Faces strictly on the outer shell of the map facing directly into the void
+    if (world_bounds.valid()) {
+      if (out_cen.x < world_bounds.mins.x - 0.1 || out_cen.x > world_bounds.maxs.x + 0.1 ||
+          out_cen.y < world_bounds.mins.y - 0.1 || out_cen.y > world_bounds.maxs.y + 0.1 ||
+          out_cen.z < world_bounds.mins.z - 0.1 || out_cen.z > world_bounds.maxs.z + 0.1) {
+        return true;
+      }
+    }
+    // 2. Faces completely buried inside another touching opaque solid brush
+    std::vector<Vec3> samples;
+    samples.reserve(s.winding.size() + 1);
+    samples.push_back(out_cen);
+    for (const auto &pt : s.winding.pts) {
+      samples.push_back(cen * 0.15 + pt * 0.85 + s.plane.normal * 0.5);
+    }
+    int gx = static_cast<int>(std::floor(out_cen.x / 256.0));
+    int gy = static_cast<int>(std::floor(out_cen.y / 256.0));
+    auto it = occluder_grid.find(grid_key(gx, gy));
+    if (it == occluder_grid.end()) return false;
+    for (size_t oi : it->second) {
+      if (oi == self_idx) continue;
+      const auto &ob = pending_world[oi];
+      if (out_cen.x < ob.box.mins.x || out_cen.x > ob.box.maxs.x ||
+          out_cen.y < ob.box.mins.y || out_cen.y > ob.box.maxs.y ||
+          out_cen.z < ob.box.mins.z || out_cen.z > ob.box.maxs.z) {
+        continue;
+      }
+      bool all_inside = true;
+      for (const auto &sp : samples) {
+        if (!point_inside_brush(sp, ob.solid, -0.02)) {
+          all_inside = false;
+          break;
+        }
+      }
+      if (all_inside) return true;
+    }
+    return false;
+  };
+
+  for (size_t idx = 0; idx < pending_world.size(); ++idx) {
+    auto &pw = pending_world[idx];
+    // Mark buried non-displacement faces as tools/toolsnodraw on a lightweight copy for face emission
+    BrushSolid emit_solid = pw.solid;
+    bool has_disp = false;
+    if (pw.sblk != nullptr) {
+      for (const auto *sd : pw.sblk->find_children("side")) {
+        if (sd->find_child("dispinfo") != nullptr) { has_disp = true; break; }
+      }
+    }
+    if (!has_disp && !is_hint_or_skip_brush(emit_solid)) {
+      for (auto &sd : emit_solid.sides) {
+        if (!is_non_rendering_material(sd.material) && is_face_buried(idx, sd)) {
+          sd.material = "tools/toolsnodraw";
+          ++culled_hidden_faces;
+        }
+      }
+    }
+    add_brush(emit_solid, true, pw.sblk, nullptr);
+    if (pw.is_structural) {
+      world_brushes.push_back(std::move(pw.solid));
+    }
+  }
+  if (culled_hidden_faces > 0) {
+    std::cout << "FillOutside hidden-face culling removed " << culled_hidden_faces
+              << " buried/void-facing surface(s)\n";
   }
   world_face_count = faces.size();
   world_brush_count = bsp_brushes.size();
