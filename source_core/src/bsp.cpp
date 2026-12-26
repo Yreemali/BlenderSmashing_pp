@@ -26,6 +26,20 @@ bool BspFile::load(const std::string &path, std::string *err) {
       lumps[i].resize(static_cast<size_t>(hdr.lumps[i].filelen));
       ifs.seekg(hdr.lumps[i].fileofs);
       ifs.read(reinterpret_cast<char *>(lumps[i].data()), hdr.lumps[i].filelen);
+      // Convert LUMP_GAME_LUMP absolute file offsets to lump-relative in memory
+      if (i == LUMP_GAME_LUMP && lumps[i].size() >= sizeof(int32_t)) {
+        int32_t cnt = 0;
+        std::memcpy(&cnt, lumps[i].data(), sizeof(int32_t));
+        for (int32_t k = 0; k < cnt; ++k) {
+          size_t off = sizeof(int32_t) + static_cast<size_t>(k) * sizeof(BspGameLumpEntry);
+          if (off + sizeof(BspGameLumpEntry) <= lumps[i].size()) {
+            BspGameLumpEntry e{};
+            std::memcpy(&e, lumps[i].data() + off, sizeof(e));
+            e.fileofs -= hdr.lumps[i].fileofs;
+            std::memcpy(lumps[i].data() + off, &e, sizeof(e));
+          }
+        }
+      }
     }
   }
   return true;
@@ -72,8 +86,25 @@ bool BspFile::save(const std::string &path, std::string *err) const {
         ofs.write(&zero, 1);
         ++cur;
       }
-      ofs.write(reinterpret_cast<const char *>(lumps[i].data()),
-                static_cast<std::streamsize>(lumps[i].size()));
+      if (i == LUMP_GAME_LUMP && lumps[i].size() >= sizeof(int32_t)) {
+        // Relocate lump-relative LUMP_GAME_LUMP offsets to exact absolute file offsets on disk!
+        std::vector<uint8_t> gl = lumps[i];
+        int32_t cnt = 0;
+        std::memcpy(&cnt, gl.data(), sizeof(int32_t));
+        for (int32_t k = 0; k < cnt; ++k) {
+          size_t off = sizeof(int32_t) + static_cast<size_t>(k) * sizeof(BspGameLumpEntry);
+          if (off + sizeof(BspGameLumpEntry) <= gl.size()) {
+            BspGameLumpEntry e{};
+            std::memcpy(&e, gl.data() + off, sizeof(e));
+            e.fileofs += hdr.lumps[i].fileofs;
+            std::memcpy(gl.data() + off, &e, sizeof(e));
+          }
+        }
+        ofs.write(reinterpret_cast<const char *>(gl.data()), static_cast<std::streamsize>(gl.size()));
+      } else {
+        ofs.write(reinterpret_cast<const char *>(lumps[i].data()),
+                  static_cast<std::streamsize>(lumps[i].size()));
+      }
     }
   }
   return static_cast<bool>(ofs);

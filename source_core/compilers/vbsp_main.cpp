@@ -337,6 +337,10 @@ int main(int argc, char **argv) {
       ti.flags = 0x0002 | 0x0400;  // SURF_SKY2D | SURF_NOLIGHT
     } else if (ml.find("toolsskybox") != std::string::npos) {
       ti.flags = 0x0004 | 0x0400;  // SURF_SKY | SURF_NOLIGHT
+    } else if (ml.find("water") != std::string::npos) {
+      ti.flags = 0x0008 | 0x0400;  // SURF_WARP | SURF_NOLIGHT
+    } else if (ml.find("glass") != std::string::npos || ml.find("window") != std::string::npos) {
+      ti.flags = 0x0010;  // SURF_TRANS
     }
     ti.texdata = get_or_add_texdata(s.material);
 
@@ -489,6 +493,17 @@ int main(int argc, char **argv) {
     emit_entity_kv(*world);
   }
 
+  struct RawStaticProp {
+    std::string model;
+    float origin[3] = {0, 0, 0};
+    float angles[3] = {0, 0, 0};
+    uint8_t solid = 6;
+    int32_t skin = 0;
+    float fade_min = -1.0f;
+    float fade_max = 0.0f;
+  };
+  std::vector<RawStaticProp> static_props;
+
   std::vector<Vec3> entity_origins;
   for (const auto *ent : doc.find_blocks("entity")) {
     if (auto orig = ent->get_property("origin")) {
@@ -516,20 +531,32 @@ int main(int argc, char **argv) {
       }
     }
 
-    // Valve VBSP standard: compile-time brush entities (func_detail, func_viscluster, etc.)
-    // are merged into world geometry and MUST NOT be written to LUMP_ENTITIES (otherwise GMod spawns ERRORs!).
+    // Valve VBSP standard: compile-time brush entities are merged into world & stripped from LUMP_ENTITIES
     if (ecls == "func_detail" || ecls == "func_viscluster" || ecls == "func_instance" ||
         ecls == "func_areaportal" || ecls == "func_occluder") {
       continue;
     }
-    // Any other brush entity whose geometry was merged into world without a submodel "*N" would spawn ERROR
     if (!ent_solids.empty() && !ent->get_property("model")) {
       continue;
     }
-    // Convert prop_static to prop_dynamic_override so static props render & collide cleanly in GMod
+    // Valve VBSP standard: compile prop_static into LUMP_GAME_LUMP ('sprp' v10), never into LUMP_ENTITIES!
     if (ecls == "prop_static") {
-      if (ent->get_property("model")) {
-        emit_entity_kv(*ent, "prop_dynamic_override");
+      if (auto mp = ent->get_property("model"); mp && !mp->empty()) {
+        RawStaticProp sp{};
+        sp.model = *mp;
+        if (auto op = ent->get_property("origin")) {
+          std::istringstream os(*op);
+          os >> sp.origin[0] >> sp.origin[1] >> sp.origin[2];
+        }
+        if (auto ap = ent->get_property("angles")) {
+          std::istringstream as(*ap);
+          as >> sp.angles[0] >> sp.angles[1] >> sp.angles[2];
+        }
+        if (auto solp = ent->get_property("solid")) sp.solid = static_cast<uint8_t>(std::atoi(solp->c_str()));
+        if (auto skp = ent->get_property("skin")) sp.skin = std::atoi(skp->c_str());
+        if (auto fmn = ent->get_property("fademindist")) sp.fade_min = std::strtof(fmn->c_str(), nullptr);
+        if (auto fmx = ent->get_property("fademaxdist")) sp.fade_max = std::strtof(fmx->c_str(), nullptr);
+        static_props.push_back(std::move(sp));
       }
       continue;
     }
@@ -555,43 +582,380 @@ int main(int argc, char **argv) {
     }
   }
 
-  // Build standard single-cluster BSP tree & PRT1 portal file
-  std::vector<BspNode> nodes(1);
-  std::vector<BspLeaf> leafs(2);
+  // Build structural BSP tree (partitioning along structural walls + explicit TOOLS/TOOLSHINT planes)
+  std::vector<BspNode> nodes;
+  std::vector<BspLeaf> leafs;
   std::vector<std::string> portal_lines;
   int num_clusters = 1;
 
-  nodes[0].planenum = 0;
-  nodes[0].children[0] = -2;  // leaf 1
-  nodes[0].children[1] = -1;  // leaf 0
+  struct SplitCand {
+    int axis = 0;
+    double coord = 0.0;
+    double weight = 0.0;
+  };
+  std::vector<SplitCand> split_planes;
+  std::vector<BBox> struct_boxes;
   if (world_bounds.valid()) {
-    nodes[0].mins[0] = static_cast<int16_t>(std::clamp(world_bounds.mins.x, -32767.0, 32767.0));
-    nodes[0].mins[1] = static_cast<int16_t>(std::clamp(world_bounds.mins.y, -32767.0, 32767.0));
-    nodes[0].mins[2] = static_cast<int16_t>(std::clamp(world_bounds.mins.z, -32767.0, 32767.0));
-    nodes[0].maxs[0] = static_cast<int16_t>(std::clamp(world_bounds.maxs.x, -32767.0, 32767.0));
-    nodes[0].maxs[1] = static_cast<int16_t>(std::clamp(world_bounds.maxs.y, -32767.0, 32767.0));
-    nodes[0].maxs[2] = static_cast<int16_t>(std::clamp(world_bounds.maxs.z, -32767.0, 32767.0));
+    std::unordered_map<int64_t, double> hist[3];
+    auto snap32 = [](double v) { return std::round(v / 32.0) * 32.0; };
+    for (const auto &b : world_brushes) {
+      BBox bb = b.bounds();
+      if (!bb.valid()) continue;
+      bool is_sky = false;
+      for (const auto &s : b.sides) {
+        std::string ml = s.material;
+        std::transform(ml.begin(), ml.end(), ml.begin(), ::tolower);
+        if (ml.find("toolsskybox") != std::string::npos) is_sky = true;
+        if (ml.find("toolshint") != std::string::npos) {
+          double ax = std::abs(s.plane.normal.x), ay = std::abs(s.plane.normal.y), az = std::abs(s.plane.normal.z);
+          int axis = (az >= ax && az >= ay) ? 2 : ((ax >= ay) ? 0 : 1);
+          double sgn = (axis == 0 ? s.plane.normal.x : (axis == 1 ? s.plane.normal.y : s.plane.normal.z)) >= 0 ? 1.0 : -1.0;
+          split_planes.push_back({axis, snap32(s.plane.dist * sgn), 1e12});
+        }
+      }
+      if (is_sky) continue;
+      struct_boxes.push_back(bb);
+      Vec3 sz = bb.size();
+      if (sz.z >= 128.0) {
+        if (sz.y >= 192.0) {
+          hist[0][static_cast<int64_t>(snap32(bb.mins.x))] += sz.y * sz.z;
+          hist[0][static_cast<int64_t>(snap32(bb.maxs.x))] += sz.y * sz.z;
+        }
+        if (sz.x >= 192.0) {
+          hist[1][static_cast<int64_t>(snap32(bb.mins.y))] += sz.x * sz.z;
+          hist[1][static_cast<int64_t>(snap32(bb.maxs.y))] += sz.x * sz.z;
+        }
+        if (bb.maxs.z < world_bounds.maxs.z - 128.0 && bb.maxs.z > world_bounds.mins.z + 128.0) {
+          hist[2][static_cast<int64_t>(snap32(bb.maxs.z))] += sz.x * sz.y * 0.5;
+        }
+      }
+    }
+    for (int ax = 0; ax < 3; ++ax) {
+      double lo = (ax == 0 ? world_bounds.mins.x : (ax == 1 ? world_bounds.mins.y : world_bounds.mins.z)) + 192.0;
+      double hi = (ax == 0 ? world_bounds.maxs.x : (ax == 1 ? world_bounds.maxs.y : world_bounds.maxs.z)) - 192.0;
+      for (const auto &[c, w] : hist[ax]) {
+        if (static_cast<double>(c) > lo && static_cast<double>(c) < hi) {
+          split_planes.push_back({ax, static_cast<double>(c), w});
+        }
+      }
+    }
+    std::sort(split_planes.begin(), split_planes.end(),
+              [](const SplitCand &a, const SplitCand &b) { return a.weight > b.weight; });
+    std::vector<SplitCand> filtered;
+    for (const auto &c : split_planes) {
+      if (filtered.size() >= 18) break;
+      bool close = false;
+      for (const auto &ex : filtered) {
+        if (ex.axis == c.axis && std::abs(ex.coord - c.coord) < 320.0) {
+          close = true;
+          break;
+        }
+      }
+      if (!close) filtered.push_back(c);
+    }
+    split_planes = std::move(filtered);
   }
-  nodes[0].firstface = 0;
-  nodes[0].numfaces = 0;
-  nodes[0].area = 1;
 
-  leafs[0].contents = 1;
-  leafs[0].cluster = -1;
-  leafs[0].area_flags = 0;
-  leafs[1].contents = 0;
-  leafs[1].cluster = 0;
-  leafs[1].area_flags = static_cast<int16_t>(1 | (1 << 9));  // area=1, LEAF_FLAGS_SKY=1
-  leafs[1].mins[0] = nodes[0].mins[0];
-  leafs[1].mins[1] = nodes[0].mins[1];
-  leafs[1].mins[2] = nodes[0].mins[2];
-  leafs[1].maxs[0] = nodes[0].maxs[0];
-  leafs[1].maxs[1] = nodes[0].maxs[1];
-  leafs[1].maxs[2] = nodes[0].maxs[2];
-  leafs[1].firstleafface = 0;
-  leafs[1].numleaffaces = static_cast<uint16_t>(leaffaces.size());
-  leafs[1].firstleafbrush = 0;
-  leafs[1].numleafbrushes = static_cast<uint16_t>(leafbrushes.size());
+  struct LeafCell {
+    BBox box;
+    int cluster_id;
+    int leaf_index;
+  };
+  std::vector<LeafCell> cells;
+
+  if (split_planes.empty() || !world_bounds.valid()) {
+    nodes.resize(1);
+    nodes[0].planenum = 0;
+    nodes[0].children[0] = -2;
+    nodes[0].children[1] = -1;
+    if (world_bounds.valid()) {
+      nodes[0].mins[0] = static_cast<int16_t>(std::clamp(world_bounds.mins.x, -32767.0, 32767.0));
+      nodes[0].mins[1] = static_cast<int16_t>(std::clamp(world_bounds.mins.y, -32767.0, 32767.0));
+      nodes[0].mins[2] = static_cast<int16_t>(std::clamp(world_bounds.mins.z, -32767.0, 32767.0));
+      nodes[0].maxs[0] = static_cast<int16_t>(std::clamp(world_bounds.maxs.x, -32767.0, 32767.0));
+      nodes[0].maxs[1] = static_cast<int16_t>(std::clamp(world_bounds.maxs.y, -32767.0, 32767.0));
+      nodes[0].maxs[2] = static_cast<int16_t>(std::clamp(world_bounds.maxs.z, -32767.0, 32767.0));
+    }
+    nodes[0].area = 1;
+    leafs.resize(2);
+    leafs[0].contents = 1;
+    leafs[0].cluster = -1;
+    leafs[1].contents = 0;
+    leafs[1].cluster = 0;
+    leafs[1].area_flags = static_cast<int16_t>(1 | (1 << 9));
+    for (int k = 0; k < 3; ++k) {
+      leafs[1].mins[k] = nodes[0].mins[k];
+      leafs[1].maxs[k] = nodes[0].maxs[k];
+    }
+    leafs[1].firstleafface = 0;
+    leafs[1].numleaffaces = static_cast<uint16_t>(leaffaces.size());
+    leafs[1].firstleafbrush = 0;
+    leafs[1].numleafbrushes = static_cast<uint16_t>(leafbrushes.size());
+    cells.push_back({world_bounds, 0, 1});
+  } else {
+    BspLeaf solid_leaf{};
+    solid_leaf.contents = 1;
+    solid_leaf.cluster = -1;
+    leafs.push_back(solid_leaf);
+
+    leaffaces.clear();
+    leafbrushes.clear();
+    auto boxes_overlap = [](const BBox &a, const BBox &b) -> bool {
+      constexpr double pad = 1.0;
+      return a.mins.x <= b.maxs.x + pad && a.maxs.x >= b.mins.x - pad &&
+             a.mins.y <= b.maxs.y + pad && a.maxs.y >= b.mins.y - pad &&
+             a.mins.z <= b.maxs.z + pad && a.maxs.z >= b.mins.z - pad;
+    };
+
+    std::function<int32_t(const BBox &, size_t)> build_node = [&](const BBox &box, size_t p_idx) -> int32_t {
+      while (p_idx < split_planes.size()) {
+        const auto &sp = split_planes[p_idx];
+        double bmin = (sp.axis == 0) ? box.mins.x : ((sp.axis == 1) ? box.mins.y : box.mins.z);
+        double bmax = (sp.axis == 0) ? box.maxs.x : ((sp.axis == 1) ? box.maxs.y : box.maxs.z);
+        if (sp.coord > bmin + 128.0 && sp.coord < bmax - 128.0) break;
+        ++p_idx;
+      }
+      if (p_idx >= split_planes.size() || cells.size() >= 64) {
+        int cid = static_cast<int>(cells.size());
+        int leaf_idx = static_cast<int>(leafs.size());
+        cells.push_back({box, cid, leaf_idx});
+        BspLeaf lf{};
+        lf.contents = 0;
+        lf.cluster = static_cast<int16_t>(cid);
+        lf.area_flags = static_cast<int16_t>(1 | (1 << 9));
+        lf.mins[0] = static_cast<int16_t>(std::clamp(box.mins.x, -32767.0, 32767.0));
+        lf.mins[1] = static_cast<int16_t>(std::clamp(box.mins.y, -32767.0, 32767.0));
+        lf.mins[2] = static_cast<int16_t>(std::clamp(box.mins.z, -32767.0, 32767.0));
+        lf.maxs[0] = static_cast<int16_t>(std::clamp(box.maxs.x, -32767.0, 32767.0));
+        lf.maxs[1] = static_cast<int16_t>(std::clamp(box.maxs.y, -32767.0, 32767.0));
+        lf.maxs[2] = static_cast<int16_t>(std::clamp(box.maxs.z, -32767.0, 32767.0));
+        size_t flf = leaffaces.size();
+        for (size_t fi = 0; fi < face_boxes.size() && leaffaces.size() < 65530; ++fi) {
+          if (face_boxes[fi].valid() && boxes_overlap(face_boxes[fi], box)) {
+            leaffaces.push_back(static_cast<uint16_t>(fi));
+          }
+        }
+        lf.firstleafface = static_cast<uint16_t>(flf);
+        lf.numleaffaces = static_cast<uint16_t>(leaffaces.size() - flf);
+        size_t flb = leafbrushes.size();
+        for (size_t bi = 0; bi < bsp_brush_boxes.size() && leafbrushes.size() < 65530; ++bi) {
+          if (bsp_brush_boxes[bi].valid() && boxes_overlap(bsp_brush_boxes[bi], box)) {
+            leafbrushes.push_back(static_cast<uint16_t>(bi));
+          }
+        }
+        lf.firstleafbrush = static_cast<uint16_t>(flb);
+        lf.numleafbrushes = static_cast<uint16_t>(leafbrushes.size() - flb);
+        leafs.push_back(lf);
+        return -(leaf_idx + 1);
+      }
+
+      const auto &sp = split_planes[p_idx];
+      BspPlane bp{};
+      bp.normal[0] = (sp.axis == 0) ? 1.0f : 0.0f;
+      bp.normal[1] = (sp.axis == 1) ? 1.0f : 0.0f;
+      bp.normal[2] = (sp.axis == 2) ? 1.0f : 0.0f;
+      bp.dist = static_cast<float>(sp.coord);
+      bp.type = sp.axis;
+      int32_t pnum = static_cast<int32_t>(planes.size());
+      planes.push_back(bp);
+
+      BBox front = box, back = box;
+      if (sp.axis == 0) {
+        front.mins.x = sp.coord;
+        back.maxs.x = sp.coord;
+      } else if (sp.axis == 1) {
+        front.mins.y = sp.coord;
+        back.maxs.y = sp.coord;
+      } else {
+        front.mins.z = sp.coord;
+        back.maxs.z = sp.coord;
+      }
+      int32_t node_idx = static_cast<int32_t>(nodes.size());
+      nodes.push_back(BspNode{});
+      nodes[node_idx].planenum = pnum;
+      nodes[node_idx].mins[0] = static_cast<int16_t>(std::clamp(box.mins.x, -32767.0, 32767.0));
+      nodes[node_idx].mins[1] = static_cast<int16_t>(std::clamp(box.mins.y, -32767.0, 32767.0));
+      nodes[node_idx].mins[2] = static_cast<int16_t>(std::clamp(box.mins.z, -32767.0, 32767.0));
+      nodes[node_idx].maxs[0] = static_cast<int16_t>(std::clamp(box.maxs.x, -32767.0, 32767.0));
+      nodes[node_idx].maxs[1] = static_cast<int16_t>(std::clamp(box.maxs.y, -32767.0, 32767.0));
+      nodes[node_idx].maxs[2] = static_cast<int16_t>(std::clamp(box.maxs.z, -32767.0, 32767.0));
+      nodes[node_idx].area = 1;
+      int32_t c0 = build_node(front, p_idx + 1);
+      int32_t c1 = build_node(back, p_idx + 1);
+      nodes[node_idx].children[0] = c0;
+      nodes[node_idx].children[1] = c1;
+      return node_idx;
+    };
+
+    build_node(world_bounds, 0);
+    num_clusters = static_cast<int>(cells.size());
+
+    // Emit wall-occluded PRT1 portals between adjacent visleaf clusters!
+    auto point_blocked = [&](const Vec3 &pt) -> bool {
+      for (const auto &sb : struct_boxes) {
+        if (pt.x >= sb.mins.x + 1.0 && pt.x <= sb.maxs.x - 1.0 &&
+            pt.y >= sb.mins.y + 1.0 && pt.y <= sb.maxs.y - 1.0 &&
+            pt.z >= sb.mins.z + 1.0 && pt.z <= sb.maxs.z - 1.0) {
+          return true;
+        }
+      }
+      return false;
+    };
+
+    for (size_t i = 0; i < cells.size(); ++i) {
+      for (size_t j = i + 1; j < cells.size(); ++j) {
+        const BBox &a = cells[i].box;
+        const BBox &b = cells[j].box;
+        for (int ax = 0; ax < 3; ++ax) {
+          double a0 = (ax == 0) ? a.mins.x : ((ax == 1) ? a.mins.y : a.mins.z);
+          double a1 = (ax == 0) ? a.maxs.x : ((ax == 1) ? a.maxs.y : a.maxs.z);
+          double b0 = (ax == 0) ? b.mins.x : ((ax == 1) ? b.mins.y : b.mins.z);
+          double b1 = (ax == 0) ? b.maxs.x : ((ax == 1) ? b.maxs.y : b.maxs.z);
+          double plane_c = 0.0;
+          if (std::abs(a1 - b0) < 1.0) plane_c = a1;
+          else if (std::abs(b1 - a0) < 1.0) plane_c = b1;
+          else continue;
+          int u = (ax + 1) % 3, v = (ax + 2) % 3;
+          double u0 = std::max(u == 0 ? a.mins.x : (u == 1 ? a.mins.y : a.mins.z),
+                               u == 0 ? b.mins.x : (u == 1 ? b.mins.y : b.mins.z));
+          double u1 = std::min(u == 0 ? a.maxs.x : (u == 1 ? a.maxs.y : a.maxs.z),
+                               u == 0 ? b.maxs.x : (u == 1 ? b.maxs.y : b.maxs.z));
+          double v0 = std::max(v == 0 ? a.mins.x : (v == 1 ? a.mins.y : a.mins.z),
+                               v == 0 ? b.mins.x : (v == 1 ? b.mins.y : b.mins.z));
+          double v1 = std::min(v == 0 ? a.maxs.x : (v == 1 ? a.maxs.y : a.maxs.z),
+                               v == 0 ? b.maxs.x : (v == 1 ? b.maxs.y : b.maxs.z));
+          if (u1 - u0 < 16.0 || v1 - v0 < 16.0) continue;
+
+          // Check 5 sample points across the portal; skip if completely sealed by solid structural wall
+          bool any_open = false;
+          const double fr[5][2] = {{0.5, 0.5}, {0.25, 0.25}, {0.75, 0.25}, {0.25, 0.75}, {0.75, 0.75}};
+          for (int s = 0; s < 5; ++s) {
+            double c[3];
+            c[ax] = plane_c;
+            c[u] = u0 + (u1 - u0) * fr[s][0];
+            c[v] = v0 + (v1 - v0) * fr[s][1];
+            if (!point_blocked({c[0], c[1], c[2]})) {
+              any_open = true;
+              break;
+            }
+          }
+          if (!any_open) continue;
+
+          auto mk = [&](double uc, double vc) {
+            double c[3];
+            c[ax] = plane_c;
+            c[u] = uc;
+            c[v] = vc;
+            std::ostringstream os;
+            os << "(" << c[0] << " " << c[1] << " " << c[2] << ")";
+            return os.str();
+          };
+          std::ostringstream pl;
+          pl << "4 " << cells[i].cluster_id << " " << cells[j].cluster_id << " "
+             << mk(u0, v0) << " " << mk(u1, v0) << " " << mk(u1, v1) << " " << mk(u0, v1);
+          portal_lines.push_back(pl.str());
+        }
+      }
+    }
+    std::cout << "Built structural BSP tree: " << nodes.size() << " nodes, "
+              << num_clusters << " visleaf cluster(s), " << portal_lines.size() << " portal(s)\n";
+  }
+
+  // Compile prop_static into genuine Source LUMP_GAME_LUMP ('sprp' v10, 72-byte BspStaticPropV10)
+  std::vector<uint8_t> game_lump_bytes;
+  if (!static_props.empty()) {
+    std::vector<std::string> dict;
+    std::unordered_map<std::string, uint16_t> dict_map;
+    std::vector<uint16_t> prop_leaves;
+    std::vector<BspStaticPropV10> sp_lumps;
+    sp_lumps.reserve(static_props.size());
+
+    auto find_leaf_for_point = [&](float px, float py, float pz) -> uint16_t {
+      int32_t cur = 0;
+      while (cur >= 0 && static_cast<size_t>(cur) < nodes.size()) {
+        const auto &nd = nodes[static_cast<size_t>(cur)];
+        const auto &pl = planes[static_cast<size_t>(nd.planenum)];
+        float d = px * pl.normal[0] + py * pl.normal[1] + pz * pl.normal[2] - pl.dist;
+        cur = (d >= 0.0f) ? nd.children[0] : nd.children[1];
+      }
+      int32_t lf = -(cur + 1);
+      if (lf <= 0 || static_cast<size_t>(lf) >= leafs.size()) lf = 1;
+      return static_cast<uint16_t>(lf);
+    };
+
+    for (const auto &rp : static_props) {
+      uint16_t midx = 0;
+      auto it = dict_map.find(rp.model);
+      if (it != dict_map.end()) {
+        midx = it->second;
+      } else {
+        midx = static_cast<uint16_t>(dict.size());
+        dict.push_back(rp.model);
+        dict_map[rp.model] = midx;
+      }
+      BspStaticPropV10 sp{};
+      sp.origin[0] = rp.origin[0];
+      sp.origin[1] = rp.origin[1];
+      sp.origin[2] = rp.origin[2];
+      sp.angles[0] = rp.angles[0];
+      sp.angles[1] = rp.angles[1];
+      sp.angles[2] = rp.angles[2];
+      sp.propType = midx;
+      sp.firstLeaf = static_cast<uint16_t>(prop_leaves.size());
+      sp.leafCount = 1;
+      prop_leaves.push_back(find_leaf_for_point(rp.origin[0], rp.origin[1], rp.origin[2] + 16.0f));
+      sp.solid = rp.solid;
+      sp.flags = 0;
+      sp.skin = rp.skin;
+      sp.fadeMinDist = rp.fade_min;
+      sp.fadeMaxDist = rp.fade_max;
+      sp.lightingOrigin[0] = rp.origin[0];
+      sp.lightingOrigin[1] = rp.origin[1];
+      sp.lightingOrigin[2] = rp.origin[2] + 16.0f;
+      sp.forcedFadeScale = 1.0f;
+      sp.diffuseModulation = 0xFFFFFFFFu;
+      sp_lumps.push_back(sp);
+    }
+
+    // Serialize sprp payload
+    std::vector<uint8_t> sprp;
+    auto push_raw = [&](const void *ptr, size_t sz) {
+      const auto *p = reinterpret_cast<const uint8_t *>(ptr);
+      sprp.insert(sprp.end(), p, p + sz);
+    };
+    int32_t ndict = static_cast<int32_t>(dict.size());
+    push_raw(&ndict, sizeof(int32_t));
+    for (const auto &m : dict) {
+      char buf[128] = {};
+      std::strncpy(buf, m.c_str(), 127);
+      push_raw(buf, 128);
+    }
+    int32_t nleaves = static_cast<int32_t>(prop_leaves.size());
+    push_raw(&nleaves, sizeof(int32_t));
+    if (!prop_leaves.empty()) push_raw(prop_leaves.data(), prop_leaves.size() * sizeof(uint16_t));
+    int32_t nprops = static_cast<int32_t>(sp_lumps.size());
+    push_raw(&nprops, sizeof(int32_t));
+    if (!sp_lumps.empty()) push_raw(sp_lumps.data(), sp_lumps.size() * sizeof(BspStaticPropV10));
+
+    // Wrap in LUMP_GAME_LUMP header (relative fileofs — BspFile::save relocates to absolute!)
+    int32_t gl_count = 1;
+    BspGameLumpEntry entry{};
+    entry.id = 0x73707270;  // 'sprp' (little-endian "prps")
+    entry.flags = 0;
+    entry.version = 10;
+    entry.fileofs = static_cast<int32_t>(sizeof(int32_t) + sizeof(BspGameLumpEntry));
+    entry.filelen = static_cast<int32_t>(sprp.size());
+
+    auto push_gl = [&](const void *ptr, size_t sz) {
+      const auto *p = reinterpret_cast<const uint8_t *>(ptr);
+      game_lump_bytes.insert(game_lump_bytes.end(), p, p + sz);
+    };
+    push_gl(&gl_count, sizeof(int32_t));
+    push_gl(&entry, sizeof(BspGameLumpEntry));
+    push_gl(sprp.data(), sprp.size());
+    std::cout << "Compiled " << sp_lumps.size() << " static prop(s) (" << dict.size()
+              << " unique models) into LUMP_GAME_LUMP ('sprp' v10)\n";
+  }
 
   std::vector<BspModel> models(1);
   if (world_bounds.valid()) {
@@ -655,6 +1019,9 @@ int main(int argc, char **argv) {
   bsp.set_lump_vec(LUMP_ORIGINALFACES, faces);
   bsp.set_lump_vec(LUMP_VERTNORMALS, vertnormals);
   bsp.set_lump_vec(LUMP_VERTNORMALINDICES, vertnormalindices);
+  if (!game_lump_bytes.empty()) {
+    bsp.lumps[LUMP_GAME_LUMP] = std::move(game_lump_bytes);
+  }
   bsp.lumps[LUMP_TEXDATA_STRING_DATA].assign(texdata_string_data.begin(), texdata_string_data.end());
   bsp.set_lump_vec(LUMP_TEXDATA_STRING_TABLE, texdata_string_table);
   bsp.set_lump_vec(LUMP_LEAFMINDISTTOWATER, leaf_water_dist);

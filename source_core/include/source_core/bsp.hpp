@@ -39,6 +39,7 @@ enum BspLumpId : size_t {
   LUMP_VERTNORMALS = 30,
   LUMP_VERTNORMALINDICES = 31,
   LUMP_DISP_VERTS = 33,
+  LUMP_GAME_LUMP = 35,
   LUMP_PAKFILE = 40,
   LUMP_TEXDATA_STRING_DATA = 43,
   LUMP_TEXDATA_STRING_TABLE = 44,
@@ -197,7 +198,38 @@ struct BspLeafAmbientLighting {
   uint8_t z = 128;
   uint8_t pad = 0;
 };
+
+struct BspGameLumpEntry {
+  int32_t id = 0;       // 'sprp' = 0x73707270 (little-endian "prps")
+  uint16_t flags = 0;
+  uint16_t version = 10;
+  int32_t fileofs = 0;  // relative in memory; relocated to absolute file offset on save()
+  int32_t filelen = 0;
+};
+
+struct BspStaticPropV10 {
+  float origin[3] = {0, 0, 0};
+  float angles[3] = {0, 0, 0};
+  uint16_t propType = 0;
+  uint16_t firstLeaf = 0;
+  uint16_t leafCount = 0;
+  uint8_t solid = 6;
+  uint8_t flags = 0;
+  int32_t skin = 0;
+  float fadeMinDist = -1.0f;
+  float fadeMaxDist = 0.0f;
+  float lightingOrigin[3] = {0, 0, 0};
+  float forcedFadeScale = 1.0f;
+  uint8_t minCPULevel = 0;
+  uint8_t maxCPULevel = 0;
+  uint8_t minGPULevel = 0;
+  uint8_t maxGPULevel = 0;
+  uint32_t diffuseModulation = 0xFFFFFFFFu;
+  uint32_t flagsEx = 0;
+};
 #pragma pack(pop)
+static_assert(sizeof(BspGameLumpEntry) == 16, "BspGameLumpEntry must be 16 bytes");
+static_assert(sizeof(BspStaticPropV10) == 72, "BspStaticPropV10 must be 72 bytes");
 
 struct BspFile {
   int32_t version = kBspVersion;
