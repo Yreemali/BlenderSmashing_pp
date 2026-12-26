@@ -55,6 +55,7 @@ struct Tri {
   Vec3f v0, e1, e2;
   Vec3f bmin, bmax, cent;
   int face_idx = 0;
+  float opacity = 1.0f;  // 1.0 = opaque; <1.0 = alpha/grate/foliage for -textureshadows
 };
 
 struct BvhNode {
@@ -157,12 +158,18 @@ struct SceneBvh {
   }
 
   bool occluded(const Vec3f &o, const Vec3f &d, float t_min, float t_max, int ignore_face = -1) const {
-    if (nodes.empty()) return false;
+    return transmission(o, d, t_min, t_max, ignore_face) <= 0.01f;
+  }
+
+  // Returns light transmittance [0..1]: 0 = fully blocked by opaque tri, partial for -textureshadows
+  float transmission(const Vec3f &o, const Vec3f &d, float t_min, float t_max, int ignore_face = -1) const {
+    if (nodes.empty()) return 1.0f;
     Vec3f inv_d{
         std::abs(d.x) > 1e-8f ? 1.0f / d.x : 1e8f,
         std::abs(d.y) > 1e-8f ? 1.0f / d.y : 1e8f,
         std::abs(d.z) > 1e-8f ? 1.0f / d.z : 1e8f,
     };
+    float vis = 1.0f;
     int stack[64];
     int sp = 0;
     stack[sp++] = 0;
@@ -174,14 +181,18 @@ struct SceneBvh {
           const auto &tr = tris[static_cast<size_t>(nd.first + i)];
           if (tr.face_idx == ignore_face) continue;
           float ht = 0;
-          if (hit_tri(o, d, tr, t_min, t_max, ht)) return true;
+          if (hit_tri(o, d, tr, t_min, t_max, ht)) {
+            if (tr.opacity >= 0.99f) return 0.0f;
+            vis *= (1.0f - tr.opacity);
+            if (vis <= 0.01f) return 0.0f;
+          }
         }
       } else {
         if (nd.left >= 0 && sp < 63) stack[sp++] = nd.left;
         if (nd.right >= 0 && sp < 63) stack[sp++] = nd.right;
       }
     }
-    return false;
+    return vis;
   }
 
   bool intersect(const Vec3f &o, const Vec3f &d, float t_min, float t_max,
@@ -362,6 +373,9 @@ int main(int argc, char **argv) {
   bool final_rad = false;
   bool write_ldr = true;
   bool write_hdr = false;
+  bool static_prop_lighting = false;
+  bool texture_shadows = false;
+  bool no_ss_props = false;
   int bounce_count = -1;  // -1 = auto (0 for -fast, 2 for normal, 4 for -final)
   int num_threads = std::max(1u, std::thread::hardware_concurrency());
 
@@ -371,6 +385,8 @@ int main(int argc, char **argv) {
       fast_rad = true;
     } else if (arg == "-final") {
       final_rad = true;
+      static_prop_lighting = true;
+      texture_shadows = true;
     } else if (arg == "-ldr") {
       write_ldr = true;
       write_hdr = false;
@@ -380,10 +396,22 @@ int main(int argc, char **argv) {
     } else if (arg == "-both") {
       write_ldr = true;
       write_hdr = true;
+    } else if (arg == "-staticproplighting") {
+      static_prop_lighting = true;
+    } else if (arg == "-staticproppolys") {
+      static_prop_lighting = true;
+    } else if (arg == "-textureshadows") {
+      texture_shadows = true;
+    } else if (arg == "-nossprops") {
+      no_ss_props = true;
     } else if (arg == "-bounce" && i + 1 < argc) {
       bounce_count = std::clamp(std::atoi(argv[++i]), 0, 16);
     } else if (arg == "-threads" && i + 1 < argc) {
       num_threads = std::max(1, std::atoi(argv[++i]));
+    } else if ((arg == "-lights" || arg == "-StaticPropSampleScale" ||
+                arg == "-maxdispsamplesize" || arg == "-game") &&
+               i + 1 < argc) {
+      ++i;  // accept standard Valve vrad options with 1 argument
     } else if (!arg.empty() && arg[0] != '-') {
       bsp_path = arg;
     }
@@ -392,7 +420,8 @@ int main(int argc, char **argv) {
     bounce_count = fast_rad ? 0 : (final_rad ? 4 : 2);
   }
   if (bsp_path.empty()) {
-    std::cerr << "Usage: vrad [-ldr|-hdr|-both] [-fast|-final] [-threads N] <map.bsp>\n";
+    std::cerr << "Usage: vrad [-ldr|-hdr|-both] [-fast|-final] [-staticproplighting] "
+                 "[-textureshadows] [-bounce N] [-threads N] <map.bsp>\n";
     return 1;
   }
 
@@ -401,7 +430,9 @@ int main(int argc, char **argv) {
 
   std::cout << "Valve Software - vrad (BlenderSmashing++ Native C++20 BVH Raytracer)\n";
   std::cout << num_threads << " threads"
-            << (fast_rad ? " (-fast)" : (final_rad ? " (-final)" : " (normal)")) << "\n";
+            << (fast_rad ? " (-fast)" : (final_rad ? " (-final)" : " (normal)"))
+            << (static_prop_lighting ? " -staticproplighting" : "")
+            << (texture_shadows ? " -textureshadows" : "") << "\n";
   std::cout << "Reading " << p.string() << "...\n";
 
   std::string err;
@@ -418,18 +449,60 @@ int main(int argc, char **argv) {
 
   auto faces = bsp.get_lump_vec<BspFace>(LUMP_FACES);
   auto texinfos = bsp.get_lump_vec<BspTexInfo>(LUMP_TEXINFO);
+  auto texdatas = bsp.get_lump_vec<BspTexData>(LUMP_TEXDATA);
+  auto texstr_tbl = bsp.get_lump_vec<int32_t>(LUMP_TEXDATA_STRING_TABLE);
+  const auto &texstr_data = bsp.lumps[LUMP_TEXDATA_STRING_DATA];
   auto planes = bsp.get_lump_vec<BspPlane>(LUMP_PLANES);
   auto verts = bsp.get_lump_vec<BspVertex>(LUMP_VERTEXES);
   auto edges = bsp.get_lump_vec<BspEdge>(LUMP_EDGES);
   auto surfedges = bsp.get_lump_vec<int32_t>(LUMP_SURFEDGES);
   auto leafs = bsp.get_lump_vec<BspLeaf>(LUMP_LEAFS);
+  auto disp_infos = bsp.get_lump_vec<BspDispInfo>(LUMP_DISPINFO);
+  auto disp_verts = bsp.get_lump_vec<BspDispVert>(LUMP_DISP_VERTS);
 
-  // Build opaque triangle BVH (skip SKY, WARP/water, TRANS/glass so sun shines through windows & sky!)
+  auto get_face_material_lower = [&](int16_t ti_idx) -> std::string {
+    if (ti_idx < 0 || static_cast<size_t>(ti_idx) >= texinfos.size()) return "";
+    int32_t td = texinfos[static_cast<size_t>(ti_idx)].texdata;
+    if (td < 0 || static_cast<size_t>(td) >= texdatas.size()) return "";
+    int32_t st = texdatas[static_cast<size_t>(td)].nameStringTableID;
+    if (st < 0 || static_cast<size_t>(st) >= texstr_tbl.size()) return "";
+    int32_t ofs = texstr_tbl[static_cast<size_t>(st)];
+    if (ofs < 0 || static_cast<size_t>(ofs) >= texstr_data.size()) return "";
+    std::string s(reinterpret_cast<const char *>(texstr_data.data() + ofs));
+    std::transform(s.begin(), s.end(), s.begin(), ::tolower);
+    return s;
+  };
+
+  // Displaced terrain grid per displacement face (used for both BVH shadow casting and curved shading)
+  struct DispMesh {
+    int side = 0;
+    std::vector<Vec3f> pts;
+    std::vector<Vec3f> norms;
+  };
+  std::vector<int> face_to_disp_mesh(faces.size(), -1);
+  std::vector<DispMesh> disp_meshes;
+  size_t disp_bvh_tris = 0;
+  size_t alpha_bvh_tris = 0;
+
+  // Build BVH over opaque brush faces + displacement terrain triangles (+ partial-opacity -textureshadows!)
   SceneBvh bvh;
   std::vector<Vec3f> face_centers(faces.size());
   std::vector<Vec3f> face_normals(faces.size(), {0, 0, 1});
   std::vector<Vec3f> face_bmin(faces.size(), {1e30f, 1e30f, 1e30f});
   std::vector<Vec3f> face_bmax(faces.size(), {-1e30f, -1e30f, -1e30f});
+
+  auto push_tri = [&](const Vec3f &a, const Vec3f &b, const Vec3f &c, int fi, float opacity) {
+    Tri tr{};
+    tr.v0 = a;
+    tr.e1 = b - a;
+    tr.e2 = c - a;
+    tr.bmin = {std::min({a.x, b.x, c.x}), std::min({a.y, b.y, c.y}), std::min({a.z, b.z, c.z})};
+    tr.bmax = {std::max({a.x, b.x, c.x}), std::max({a.y, b.y, c.y}), std::max({a.z, b.z, c.z})};
+    tr.cent = (a + b + c) * (1.0f / 3.0f);
+    tr.face_idx = fi;
+    tr.opacity = opacity;
+    bvh.tris.push_back(tr);
+  };
 
   for (size_t fi = 0; fi < faces.size(); ++fi) {
     const auto &f = faces[fi];
@@ -440,7 +513,31 @@ int main(int argc, char **argv) {
     int32_t tflags = (f.texinfo >= 0 && static_cast<size_t>(f.texinfo) < texinfos.size())
                          ? texinfos[static_cast<size_t>(f.texinfo)].flags
                          : 0;
-    bool opaque_caster = ((tflags & (0x0002 | 0x0004 | 0x0008 | 0x0010 | 0x0400)) == 0);
+    // Skip SKY (0x0004/0x0002), WARP/water (0x0008), NODRAW (0x0080/0x0400)
+    bool is_sky_or_water = ((tflags & (0x0002 | 0x0004 | 0x0008 | 0x0400)) != 0);
+    bool is_trans = ((tflags & 0x0010) != 0);
+    float tri_opacity = 0.0f;
+    if (!is_sky_or_water) {
+      if (!is_trans) {
+        tri_opacity = 1.0f;
+        if (texture_shadows) {
+          std::string mat = get_face_material_lower(f.texinfo);
+          if (mat.find("fence") != std::string::npos || mat.find("grate") != std::string::npos ||
+              mat.find("chainlink") != std::string::npos || mat.find("foliage") != std::string::npos ||
+              mat.find("leaves") != std::string::npos || mat.find("vine") != std::string::npos ||
+              mat.find("wire") != std::string::npos || mat.find("net") != std::string::npos) {
+            tri_opacity = 0.55f;
+          }
+        }
+      } else if (texture_shadows) {
+        std::string mat = get_face_material_lower(f.texinfo);
+        if (mat.find("glass") != std::string::npos || mat.find("window") != std::string::npos) {
+          tri_opacity = 0.18f;
+        } else {
+          tri_opacity = 0.55f;
+        }
+      }
+    }
 
     std::vector<Vec3f> poly;
     poly.reserve(static_cast<size_t>(std::max<int16_t>(0, f.numedges)));
@@ -457,26 +554,87 @@ int main(int argc, char **argv) {
       }
     }
     if (!poly.empty()) face_centers[fi] = cen * (1.0f / static_cast<float>(poly.size()));
-    if (opaque_caster && poly.size() >= 3) {
+
+    // Triangulate Displacement surface into BVH and store curved mesh for luxel shading!
+    if (f.dispinfo >= 0 && static_cast<size_t>(f.dispinfo) < disp_infos.size() && poly.size() == 4) {
+      const auto &di = disp_infos[static_cast<size_t>(f.dispinfo)];
+      int side = (1 << std::clamp(di.power, 2, 4)) + 1;
+      size_t vcount = static_cast<size_t>(side * side);
+      if (di.DispVertStart >= 0 && static_cast<size_t>(di.DispVertStart) + vcount <= disp_verts.size()) {
+        Vec3f sp{di.startPosition[0], di.startPosition[1], di.startPosition[2]};
+        int start_c = 0;
+        float best_d2 = 1e30f;
+        for (int c = 0; c < 4; ++c) {
+          Vec3f diff = poly[static_cast<size_t>(c)] - sp;
+          float d2 = diff.dot(diff);
+          if (d2 < best_d2) { best_d2 = d2; start_c = c; }
+        }
+        Vec3f c0 = poly[static_cast<size_t>(start_c)];
+        Vec3f c1 = poly[static_cast<size_t>((start_c + 1) & 3)];
+        Vec3f c2 = poly[static_cast<size_t>((start_c + 2) & 3)];
+        Vec3f c3 = poly[static_cast<size_t>((start_c + 3) & 3)];
+
+        DispMesh dm{};
+        dm.side = side;
+        dm.pts.resize(vcount);
+        dm.norms.resize(vcount, face_normals[fi]);
+        float inv_s = 1.0f / static_cast<float>(side - 1);
+        for (int r = 0; r < side; ++r) {
+          float v = static_cast<float>(r) * inv_s;
+          Vec3f e_left = c0 * (1.0f - v) + c3 * v;
+          Vec3f e_right = c1 * (1.0f - v) + c2 * v;
+          for (int col = 0; col < side; ++col) {
+            float u = static_cast<float>(col) * inv_s;
+            Vec3f base = e_left * (1.0f - u) + e_right * u;
+            const auto &dv = disp_verts[static_cast<size_t>(di.DispVertStart + r * side + col)];
+            Vec3f p3 = base + Vec3f{dv.vec[0], dv.vec[1], dv.vec[2]} * dv.dist;
+            dm.pts[static_cast<size_t>(r * side + col)] = p3;
+            face_bmin[fi] = {std::min(face_bmin[fi].x, p3.x), std::min(face_bmin[fi].y, p3.y), std::min(face_bmin[fi].z, p3.z)};
+            face_bmax[fi] = {std::max(face_bmax[fi].x, p3.x), std::max(face_bmax[fi].y, p3.y), std::max(face_bmax[fi].z, p3.z)};
+          }
+        }
+        // Smooth per-vertex normals from adjacent displaced grid points
+        for (int r = 0; r < side; ++r) {
+          for (int col = 0; col < side; ++col) {
+            int cl = std::max(0, col - 1), cr = std::min(side - 1, col + 1);
+            int rd = std::max(0, r - 1), ru = std::min(side - 1, r + 1);
+            Vec3f du = dm.pts[static_cast<size_t>(r * side + cr)] - dm.pts[static_cast<size_t>(r * side + cl)];
+            Vec3f dv = dm.pts[static_cast<size_t>(ru * side + col)] - dm.pts[static_cast<size_t>(rd * side + col)];
+            Vec3f nn = du.cross(dv);
+            if (nn.dot(face_normals[fi]) < 0.0f) nn = nn * -1.0f;
+            if (nn.len() > 1e-5f) dm.norms[static_cast<size_t>(r * side + col)] = nn.norm();
+          }
+        }
+        if (tri_opacity > 0.0f) {
+          for (int r = 0; r + 1 < side; ++r) {
+            for (int col = 0; col + 1 < side; ++col) {
+              const Vec3f &p00 = dm.pts[static_cast<size_t>(r * side + col)];
+              const Vec3f &p10 = dm.pts[static_cast<size_t>(r * side + col + 1)];
+              const Vec3f &p11 = dm.pts[static_cast<size_t>((r + 1) * side + col + 1)];
+              const Vec3f &p01 = dm.pts[static_cast<size_t>((r + 1) * side + col)];
+              push_tri(p00, p10, p11, static_cast<int>(fi), tri_opacity);
+              push_tri(p00, p11, p01, static_cast<int>(fi), tri_opacity);
+              disp_bvh_tris += 2;
+            }
+          }
+        }
+        face_to_disp_mesh[fi] = static_cast<int>(disp_meshes.size());
+        disp_meshes.push_back(std::move(dm));
+        continue;
+      }
+    }
+
+    if (tri_opacity > 0.0f && poly.size() >= 3) {
       for (size_t k = 1; k + 1 < poly.size(); ++k) {
-        Tri tr{};
-        tr.v0 = poly[0];
-        tr.e1 = poly[k] - poly[0];
-        tr.e2 = poly[k + 1] - poly[0];
-        tr.bmin = {std::min({poly[0].x, poly[k].x, poly[k + 1].x}),
-                   std::min({poly[0].y, poly[k].y, poly[k + 1].y}),
-                   std::min({poly[0].z, poly[k].z, poly[k + 1].z})};
-        tr.bmax = {std::max({poly[0].x, poly[k].x, poly[k + 1].x}),
-                   std::max({poly[0].y, poly[k].y, poly[k + 1].y}),
-                   std::max({poly[0].z, poly[k].z, poly[k + 1].z})};
-        tr.cent = (poly[0] + poly[k] + poly[k + 1]) * (1.0f / 3.0f);
-        tr.face_idx = static_cast<int>(fi);
-        bvh.tris.push_back(tr);
+        push_tri(poly[0], poly[k], poly[k + 1], static_cast<int>(fi), tri_opacity);
+        if (tri_opacity < 0.99f) ++alpha_bvh_tris;
       }
     }
   }
   bvh.build();
-  std::cout << "Built BVH over " << bvh.tris.size() << " opaque triangles (" << bvh.nodes.size() << " nodes)\n";
+  std::cout << "Built BVH over " << bvh.tris.size() << " triangles (" << bvh.nodes.size()
+            << " nodes, " << disp_bvh_tris << " disp tris, " << alpha_bvh_tris
+            << " texture-shadow tris)\n";
 
   // Precompute Fibonacci hemisphere directions in tangent space for smooth noise-free AO & GI!
   const int n_hemi = fast_rad ? 6 : (final_rad ? 20 : 12);
@@ -520,17 +678,15 @@ int main(int argc, char **argv) {
     Vec3f origin = pos + n * 2.5f;
     Vec3f col{0.04f, 0.04f, 0.05f};
 
-    // 1. Directional sunlight with BVH soft shadows
+    // 1. Directional sunlight with BVH soft shadows (+ -textureshadows partial transmittance)
     if (env_light.valid) {
       float ndotsun = std::max(0.0f, n.dot(env_light.to_sun));
       if (ndotsun > 0.01f) {
-        int lit_rays = 0;
+        float lit_rays = 0.0f;
         for (const auto &sd : sun_dirs) {
-          if (!bvh.occluded(origin, sd, 1.0f, 32768.0f, fi)) {
-            ++lit_rays;
-          }
+          lit_rays += bvh.transmission(origin, sd, 1.0f, 32768.0f, fi);
         }
-        float sun_vis = static_cast<float>(lit_rays) / static_cast<float>(sun_dirs.size());
+        float sun_vis = lit_rays / static_cast<float>(sun_dirs.size());
         float sun_s = std::clamp(env_light.sun_intensity / 255.0f, 0.2f, 2.2f) * 0.90f * ndotsun * sun_vis;
         col.x += env_light.sun_r * sun_s;
         col.y += env_light.sun_g * sun_s;
@@ -540,14 +696,12 @@ int main(int argc, char **argv) {
       // 2. Hemisphere Sky Ambient Occlusion
       Vec3f t{}, b{};
       make_basis(n, t, b);
-      int sky_hits = 0;
+      float sky_hits = 0.0f;
       for (const auto &hd : hemi_dirs) {
         Vec3f wd = (t * hd.x + b * hd.y + n * hd.z).norm();
-        if (!bvh.occluded(origin, wd, 1.0f, 1024.0f, fi)) {
-          ++sky_hits;
-        }
+        sky_hits += bvh.transmission(origin, wd, 1.0f, 1024.0f, fi);
       }
-      out_ao = static_cast<float>(sky_hits) / static_cast<float>(hemi_dirs.size());
+      out_ao = sky_hits / static_cast<float>(hemi_dirs.size());
       float amb_s = std::clamp(env_light.amb_intensity / 255.0f, 0.15f, 1.5f) * (0.18f + 0.55f * out_ao);
       col.x += env_light.amb_r * amb_s;
       col.y += env_light.amb_g * amb_s;
@@ -557,7 +711,7 @@ int main(int argc, char **argv) {
       col = {0.16f, 0.16f, 0.18f};
     }
 
-    // 3. Local point & spot lights with BVH shadow rays
+    // 3. Local point & spot lights with BVH shadow rays (+ -textureshadows)
     for (const auto &l : lights) {
       Vec3f d = l.origin - origin;
       float dist2 = d.dot(d);
@@ -574,8 +728,9 @@ int main(int argc, char **argv) {
           spot_f = (cos_a - l.cos_outer) / std::max(1e-4f, l.cos_inner - l.cos_outer);
         }
       }
-      if (bvh.occluded(origin, ldir, 1.0f, dist - 4.0f, fi)) continue;
-      float atten = (l.intensity / 255.0f) * (14000.0f / (dist2 + 1200.0f)) * ndotl * spot_f;
+      float vis = bvh.transmission(origin, ldir, 1.0f, dist - 4.0f, fi);
+      if (vis <= 0.01f) continue;
+      float atten = (l.intensity / 255.0f) * (14000.0f / (dist2 + 1200.0f)) * ndotl * spot_f * vis;
       col.x += l.r * atten;
       col.y += l.g * atten;
       col.z += l.b * atten;
@@ -615,10 +770,31 @@ int main(int argc, char **argv) {
       Vec3f fcen = face_centers[fi];
 
       Vec3f sum_rgb{0, 0, 0};
+      int disp_mi = face_to_disp_mesh[fi];
       for (int lv = 0; lv < fl.h; ++lv) {
         for (int lu = 0; lu < fl.w; ++lu) {
           Vec3f pos = fcen;
-          if (has_inv) {
+          Vec3f sample_n = n;
+          if (disp_mi >= 0) {
+            // Sample curved displacement terrain position & smooth normal!
+            const auto &dm = disp_meshes[static_cast<size_t>(disp_mi)];
+            float fu = (fl.w > 1) ? static_cast<float>(lu) / static_cast<float>(fl.w - 1) : 0.5f;
+            float fv = (fl.h > 1) ? static_cast<float>(lv) / static_cast<float>(fl.h - 1) : 0.5f;
+            float gx = fu * static_cast<float>(dm.side - 1);
+            float gy = fv * static_cast<float>(dm.side - 1);
+            int ix = std::clamp(static_cast<int>(gx), 0, dm.side - 2);
+            int iy = std::clamp(static_cast<int>(gy), 0, dm.side - 2);
+            float tx = gx - static_cast<float>(ix);
+            float ty = gy - static_cast<float>(iy);
+            size_t i00 = static_cast<size_t>(iy * dm.side + ix);
+            size_t i10 = i00 + 1;
+            size_t i01 = i00 + static_cast<size_t>(dm.side);
+            size_t i11 = i01 + 1;
+            pos = (dm.pts[i00] * (1.0f - tx) + dm.pts[i10] * tx) * (1.0f - ty) +
+                  (dm.pts[i01] * (1.0f - tx) + dm.pts[i11] * tx) * ty;
+            sample_n = ((dm.norms[i00] * (1.0f - tx) + dm.norms[i10] * tx) * (1.0f - ty) +
+                        (dm.norms[i01] * (1.0f - tx) + dm.norms[i11] * tx) * ty).norm();
+          } else if (has_inv) {
             double rhs0 = static_cast<double>(f.lightmapTextureMinsInLuxels[0] + lu) + 0.5 - ti.lightmapVecs[0][3];
             double rhs1 = static_cast<double>(f.lightmapTextureMinsInLuxels[1] + lv) + 0.5 - ti.lightmapVecs[1][3];
             double rhs2 = plane_d;
@@ -631,7 +807,7 @@ int main(int argc, char **argv) {
             pos.z = std::clamp(pos.z, bmn.z, bmx.z);
           }
           float ao = 1.0f;
-          Vec3f c = eval_direct_point(pos, n, static_cast<int>(fi), ao);
+          Vec3f c = eval_direct_point(pos, sample_n, static_cast<int>(fi), ao);
           fl.rgb[static_cast<size_t>(lv * fl.w + lu)] = c;
           sum_rgb = sum_rgb + c;
         }
@@ -711,32 +887,119 @@ int main(int argc, char **argv) {
     }
   }
 
-  // Compute real 6-directional Leaf Ambient Cubes for dynamic props, players & weapons!
+  // Parse LUMP_GAME_LUMP ('sprp' v10) static props for -staticproplighting dense ambient cubes
+  std::vector<std::vector<Vec3f>> leaf_prop_pts(leafs.size());
+  size_t total_static_props = 0;
+  if (!no_ss_props && (static_prop_lighting || !fast_rad) &&
+      bsp.lumps[LUMP_GAME_LUMP].size() >= sizeof(int32_t)) {
+    const auto &gl = bsp.lumps[LUMP_GAME_LUMP];
+    int32_t gl_cnt = 0;
+    std::memcpy(&gl_cnt, gl.data(), sizeof(int32_t));
+    for (int32_t k = 0; k < gl_cnt; ++k) {
+      size_t eofs = sizeof(int32_t) + static_cast<size_t>(k) * sizeof(BspGameLumpEntry);
+      if (eofs + sizeof(BspGameLumpEntry) > gl.size()) break;
+      BspGameLumpEntry ge{};
+      std::memcpy(&ge, gl.data() + eofs, sizeof(ge));
+      if (ge.id == 0x73707270 && ge.version == 10 && ge.fileofs >= 0 &&
+          static_cast<size_t>(ge.fileofs) + 12 <= gl.size()) {
+        size_t p = static_cast<size_t>(ge.fileofs);
+        int32_t dict_n = 0;
+        std::memcpy(&dict_n, gl.data() + p, 4);
+        p += 4 + static_cast<size_t>(std::max(0, dict_n)) * 128;
+        if (p + 4 > gl.size()) break;
+        int32_t leaf_n = 0;
+        std::memcpy(&leaf_n, gl.data() + p, 4);
+        size_t leaf_arr_ofs = p + 4;
+        p += 4 + static_cast<size_t>(std::max(0, leaf_n)) * 2;
+        if (p + 4 > gl.size()) break;
+        int32_t prop_n = 0;
+        std::memcpy(&prop_n, gl.data() + p, 4);
+        p += 4;
+        for (int32_t pi = 0; pi < prop_n; ++pi) {
+          if (p + sizeof(BspStaticPropV10) > gl.size()) break;
+          BspStaticPropV10 sp{};
+          std::memcpy(&sp, gl.data() + p, sizeof(sp));
+          p += sizeof(BspStaticPropV10);
+          ++total_static_props;
+          if (sp.leafCount > 0 &&
+              leaf_arr_ofs + static_cast<size_t>(sp.firstLeaf + 1) * 2 <= gl.size()) {
+            uint16_t li = 0;
+            std::memcpy(&li, gl.data() + leaf_arr_ofs + static_cast<size_t>(sp.firstLeaf) * 2, 2);
+            if (li > 0 && li < leafs.size() && leaf_prop_pts[li].size() < 16) {
+              leaf_prop_pts[li].push_back({sp.origin[0], sp.origin[1], sp.origin[2] + 24.0f});
+            }
+          }
+        }
+        break;
+      }
+    }
+  }
+
+  // Compute real 6-directional Leaf Ambient Cubes (+ per-static-prop ambient cubes!) in parallel
   const Vec3f cube_dirs[6] = {
       {1, 0, 0}, {-1, 0, 0}, {0, 1, 0}, {0, -1, 0}, {0, 0, 1}, {0, 0, -1},
   };
+  struct AmbTask {
+    Vec3f pos;
+    uint8_t qx = 128, qy = 128, qz = 128;
+  };
   std::vector<BspLeafAmbientIndex> amb_idx(leafs.size());
-  std::vector<BspLeafAmbientLighting> amb_lit;
+  std::vector<AmbTask> amb_tasks;
   for (size_t i = 0; i < leafs.size(); ++i) {
     if (i == 0 || leafs[i].cluster < 0) {
       amb_idx[i] = {0, 0};
       continue;
     }
-    amb_idx[i].ambientSampleCount = 1;
-    amb_idx[i].firstAmbientSample = static_cast<uint16_t>(amb_lit.size());
+    if (amb_tasks.size() >= 65500) {
+      amb_idx[i] = {0, 0};
+      continue;
+    }
+    amb_idx[i].firstAmbientSample = static_cast<uint16_t>(amb_tasks.size());
     Vec3f lcen{0.5f * (leafs[i].mins[0] + leafs[i].maxs[0]),
                0.5f * (leafs[i].mins[1] + leafs[i].maxs[1]),
                std::min<float>(leafs[i].mins[2] + 64.0f, 0.5f * (leafs[i].mins[2] + leafs[i].maxs[2]))};
-    BspLeafAmbientLighting sample{};
-    for (int d = 0; d < 6; ++d) {
-      float ao = 0.7f;
-      Vec3f c = eval_direct_point(lcen, cube_dirs[d], -1, ao);
-      sample.cube[d] = encode_rgb_exp32(
-          std::clamp<double>(c.x, 0.05, 1.8),
-          std::clamp<double>(c.y, 0.05, 1.8),
-          std::clamp<double>(c.z, 0.05, 1.8));
+    amb_tasks.push_back({lcen, 128, 128, 128});
+
+    float dx = std::max(1.0f, static_cast<float>(leafs[i].maxs[0] - leafs[i].mins[0]));
+    float dy = std::max(1.0f, static_cast<float>(leafs[i].maxs[1] - leafs[i].mins[1]));
+    float dz = std::max(1.0f, static_cast<float>(leafs[i].maxs[2] - leafs[i].mins[2]));
+    for (const auto &pp : leaf_prop_pts[i]) {
+      if (amb_tasks.size() >= 65500) break;
+      uint8_t qx = static_cast<uint8_t>(std::clamp((pp.x - leafs[i].mins[0]) / dx * 255.0f, 0.0f, 255.0f));
+      uint8_t qy = static_cast<uint8_t>(std::clamp((pp.y - leafs[i].mins[1]) / dy * 255.0f, 0.0f, 255.0f));
+      uint8_t qz = static_cast<uint8_t>(std::clamp((pp.z - leafs[i].mins[2]) / dz * 255.0f, 0.0f, 255.0f));
+      amb_tasks.push_back({pp, qx, qy, qz});
     }
-    amb_lit.push_back(sample);
+    amb_idx[i].ambientSampleCount =
+        static_cast<uint16_t>(amb_tasks.size() - amb_idx[i].firstAmbientSample);
+  }
+
+  std::vector<BspLeafAmbientLighting> amb_lit(amb_tasks.size());
+  std::atomic<size_t> next_amb{0};
+  auto amb_worker = [&]() {
+    while (true) {
+      size_t idx = next_amb.fetch_add(1);
+      if (idx >= amb_tasks.size()) break;
+      const auto &tk = amb_tasks[idx];
+      BspLeafAmbientLighting sample{};
+      sample.x = tk.qx;
+      sample.y = tk.qy;
+      sample.z = tk.qz;
+      for (int d = 0; d < 6; ++d) {
+        float ao = 0.7f;
+        Vec3f c = eval_direct_point(tk.pos, cube_dirs[d], -1, ao);
+        sample.cube[d] = encode_rgb_exp32(
+            std::clamp<double>(c.x, 0.05, 1.8),
+            std::clamp<double>(c.y, 0.05, 1.8),
+            std::clamp<double>(c.z, 0.05, 1.8));
+      }
+      amb_lit[idx] = sample;
+    }
+  };
+  {
+    std::vector<std::thread> threads;
+    for (int t = 0; t < num_threads; ++t) threads.emplace_back(amb_worker);
+    for (auto &th : threads) th.join();
   }
 
   if (write_ldr) {

@@ -2,6 +2,7 @@
 #include "source_core/bsp.hpp"
 #include "source_core/disp.hpp"
 #include "source_core/vmf.hpp"
+#include "source_core/vphysics_builder.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -373,8 +374,10 @@ int main(int argc, char **argv) {
     int32_t numfaces = 0;
     std::vector<uint16_t> face_indices;
     std::vector<uint16_t> brush_indices;
+    std::vector<BrushSolid> phys_brushes;
   };
   std::vector<PendingSubmodel> submodels;
+  std::vector<BrushSolid> world_phys_brushes;
   size_t world_face_count = 0;
   size_t world_brush_count = 0;
 
@@ -416,6 +419,29 @@ int main(int argc, char **argv) {
       }
       bsp_brushes.push_back(bb);
       bsp_brush_boxes.push_back(solid.bounds());
+      // Collect solid brushes for VPhysics LUMP_PHYSCOLLIDE (skip skybox, water, triggers)
+      bool is_phys_solid = emit_render_faces;
+      if (is_phys_solid) {
+        bool all_non_phys = true;
+        for (const auto &s : solid.sides) {
+          std::string lm = s.material;
+          std::transform(lm.begin(), lm.end(), lm.begin(), ::tolower);
+          if (lm.find("skybox") == std::string::npos && lm.find("water") == std::string::npos &&
+              lm.find("trigger") == std::string::npos && lm.find("areaportal") == std::string::npos &&
+              lm.find("occluder") == std::string::npos && lm.find("playerclip") == std::string::npos) {
+            all_non_phys = false;
+            break;
+          }
+        }
+        is_phys_solid = !all_non_phys;
+      }
+      if (is_phys_solid) {
+        if (sub_out) {
+          sub_out->phys_brushes.push_back(solid);
+        } else {
+          world_phys_brushes.push_back(solid);
+        }
+      }
     }
 
     for (size_t si = 0; si < solid.sides.size(); ++si) {
@@ -655,9 +681,10 @@ int main(int argc, char **argv) {
       std::transform(ecls.begin(), ecls.end(), ecls.begin(), ::tolower);
     }
 
-    // Already merged into world geometry above
+    // Already merged into world geometry or compile-time-only Valve entities
     if (ecls == "func_detail" || ecls == "func_viscluster" || ecls == "func_instance" ||
-        ecls == "func_areaportal" || ecls == "func_occluder") {
+        ecls == "func_areaportal" || ecls == "func_occluder" ||
+        ecls == "info_lighting" || ecls == "func_detail_blocker") {
       continue;
     }
 
@@ -1301,6 +1328,23 @@ int main(int argc, char **argv) {
   bsp.set_lump_vec(LUMP_BRUSHSIDES, bsp_brushsides);
   bsp.set_lump_vec(LUMP_AREAS, areas);
   bsp.set_lump_vec(LUMP_AREAPORTALS, areaportals);
+  // Build Valve VPhysics LUMP_PHYSCOLLIDE (lump 29) for world + dynamic brush submodels (*1..*N)
+  std::vector<uint8_t> phys_lump;
+  if (!world_phys_brushes.empty()) {
+    vphysics::append_phys_model(phys_lump, 0, world_phys_brushes, true);
+  }
+  for (const auto &sub : submodels) {
+    if (!sub.phys_brushes.empty()) {
+      vphysics::append_phys_model(phys_lump, sub.model_idx, sub.phys_brushes, false);
+    }
+  }
+  vphysics::finalize_phys_lump(phys_lump);
+  if (!phys_lump.empty()) {
+    bsp.lumps[LUMP_PHYSCOLLIDE] = std::move(phys_lump);
+    std::cout << "Built VPhysics LUMP_PHYSCOLLIDE (" << (bsp.lumps[LUMP_PHYSCOLLIDE].size() / 1024.0)
+              << " KB, world + " << submodels.size() << " submodels)\n";
+  }
+
   if (!disp_infos.empty()) {
     bsp.set_lump_vec(LUMP_DISPINFO, disp_infos);
     bsp.set_lump_vec(LUMP_DISP_VERTS, disp_verts);
