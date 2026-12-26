@@ -360,32 +360,81 @@ int main(int argc, char **argv) {
     return ti_idx;
   };
 
+  std::vector<BspDispInfo> disp_infos;
+  std::vector<BspDispVert> disp_verts;
+  std::vector<BspDispTri> disp_tris;
+  std::vector<BspCubemapSample> cubemaps;
+  std::vector<BspOverlay> overlays;
+
+  struct PendingSubmodel {
+    int32_t model_idx = 0;
+    BBox bounds;
+    int32_t firstface = 0;
+    int32_t numfaces = 0;
+    std::vector<uint16_t> face_indices;
+    std::vector<uint16_t> brush_indices;
+  };
+  std::vector<PendingSubmodel> submodels;
+  size_t world_face_count = 0;
+  size_t world_brush_count = 0;
+
   size_t culled_tool_faces = 0;
-  auto add_brush = [&](const BrushSolid &solid, bool emit_render_faces = true) {
+  auto add_brush = [&](const BrushSolid &solid, bool emit_render_faces = true,
+                       const VmfBlock *src_solid_blk = nullptr,
+                       PendingSubmodel *sub_out = nullptr) {
     // HINT/SKIP brushes are non-solid vis-splitters: never emit collision brushes or render faces
     if (is_hint_or_skip_brush(solid)) {
       culled_tool_faces += solid.sides.size();
       return;
     }
 
-    BspBrush bb{};
-    bb.firstside = static_cast<int32_t>(bsp_brushsides.size());
-    bb.numsides = static_cast<int32_t>(solid.sides.size());
-    bb.contents = 1;
-    if (bsp_brushes.size() < 65534) {
-      leafbrushes.push_back(static_cast<uint16_t>(bsp_brushes.size()));
+    // Check if any side on this brush has a VMF dispinfo block (displacement terrain!)
+    std::vector<const VmfBlock *> side_disps(solid.sides.size(), nullptr);
+    bool has_any_disp = false;
+    if (src_solid_blk != nullptr && sub_out == nullptr) {
+      auto vmf_sides = src_solid_blk->find_children("side");
+      for (size_t i = 0; i < std::min(vmf_sides.size(), solid.sides.size()); ++i) {
+        if (const auto *db = vmf_sides[i]->find_child("dispinfo")) {
+          side_disps[i] = db;
+          has_any_disp = true;
+        }
+      }
     }
-    bsp_brushes.push_back(bb);
-    bsp_brush_boxes.push_back(solid.bounds());
 
-    for (const auto &s : solid.sides) {
+    if (!has_any_disp) {
+      BspBrush bb{};
+      bb.firstside = static_cast<int32_t>(bsp_brushsides.size());
+      bb.numsides = static_cast<int32_t>(solid.sides.size());
+      bb.contents = 1;
+      uint16_t b_idx = static_cast<uint16_t>(bsp_brushes.size());
+      if (bsp_brushes.size() < 65534) {
+        if (sub_out) {
+          sub_out->brush_indices.push_back(b_idx);
+        } else {
+          leafbrushes.push_back(b_idx);
+        }
+      }
+      bsp_brushes.push_back(bb);
+      bsp_brush_boxes.push_back(solid.bounds());
+    }
+
+    for (size_t si = 0; si < solid.sides.size(); ++si) {
+      const auto &s = solid.sides[si];
       uint16_t pnum = get_or_add_plane(s.plane);
       int16_t ti_idx = get_or_add_texinfo(s);
 
-      BspBrushSide bbs{};
-      bbs.planenum = pnum;
-      bbs.texinfo = ti_idx;
-      bsp_brushsides.push_back(bbs);
+      if (!has_any_disp) {
+        BspBrushSide bbs{};
+        bbs.planenum = pnum;
+        bbs.texinfo = ti_idx;
+        bsp_brushsides.push_back(bbs);
+      }
+
+      // Valve VBSP rule: on a displacement brush, ONLY displacement faces render!
+      if (has_any_disp && side_disps[si] == nullptr) {
+        culled_tool_faces++;
+        continue;
+      }
 
       if (!emit_render_faces || is_non_rendering_material(s.material)) {
         culled_tool_faces++;
@@ -404,8 +453,61 @@ int main(int argc, char **argv) {
         bf.origFace = static_cast<int32_t>(faces.size());
         bf.smoothingGroups = static_cast<uint32_t>(s.uv.smoothing_groups);
 
-        // Compute real lightmap extents in luxels (16 HU/luxel) so faces distribute across
-        // multiple Source lightmap pages and never overflow DX9's 32768 index buffer limit!
+        // Compile Displacement into LUMP_DISPINFO / LUMP_DISP_VERTS / LUMP_DISP_TRIS!
+        if (side_disps[si] != nullptr && s.winding.size() == 4) {
+          Displacement disp;
+          if (Displacement::from_vmf(*side_disps[si], disp) && disp.power >= 2 && disp.power <= 4) {
+            int16_t disp_idx = static_cast<int16_t>(disp_infos.size());
+            BspDispInfo di{};
+            di.startPosition[0] = static_cast<float>(disp.start_position.x);
+            di.startPosition[1] = static_cast<float>(disp.start_position.y);
+            di.startPosition[2] = static_cast<float>(disp.start_position.z);
+            di.DispVertStart = static_cast<int32_t>(disp_verts.size());
+            di.DispTriStart = static_cast<int32_t>(disp_tris.size());
+            di.power = disp.power;
+            di.minTess = 0;
+            di.smoothingAngle = 0.0f;
+            di.contents = 1;
+            di.MapFace = static_cast<uint16_t>(faces.size());
+            di.LightmapAlphaStart = 0;
+            di.LightmapSamplePositionStart = 0;
+            // Initialize all 4x2 CDispSubNeighbor::m_iNeighbor (uint16) to 0xFFFF (no neighbor)
+            for (int e = 0; e < 8; ++e) {
+              di.neighbors[e * 6 + 0] = 0xFF;
+              di.neighbors[e * 6 + 1] = 0xFF;
+            }
+            int nv = disp.num_verts();
+            for (int k = 0; k < nv; ++k) {
+              BspDispVert dv{};
+              if (static_cast<size_t>(k) < disp.normals.size()) {
+                dv.vec[0] = static_cast<float>(disp.normals[static_cast<size_t>(k)].x);
+                dv.vec[1] = static_cast<float>(disp.normals[static_cast<size_t>(k)].y);
+                dv.vec[2] = static_cast<float>(disp.normals[static_cast<size_t>(k)].z);
+              }
+              double dval = (static_cast<size_t>(k) < disp.distances.size())
+                                ? disp.distances[static_cast<size_t>(k)]
+                                : 0.0;
+              dv.dist = static_cast<float>(dval + disp.elevation);
+              dv.alpha = (static_cast<size_t>(k) < disp.alphas.size())
+                             ? static_cast<float>(disp.alphas[static_cast<size_t>(k)])
+                             : 0.0f;
+              disp_verts.push_back(dv);
+            }
+            int sv = disp.side_verts();
+            int ntris = 2 * (sv - 1) * (sv - 1);
+            for (int k = 0; k < ntris; ++k) {
+              BspDispTri dt{};
+              dt.tags = (static_cast<size_t>(k) < disp.triangle_tags.size())
+                            ? static_cast<uint16_t>(disp.triangle_tags[static_cast<size_t>(k)] | 0x0001)
+                            : 0x0001;
+              disp_tris.push_back(dt);
+            }
+            disp_infos.push_back(di);
+            bf.dispinfo = disp_idx;
+          }
+        }
+
+        // Compute real lightmap extents in luxels (32 HU/luxel)
         const BspTexInfo &ti_ref = texinfos[static_cast<size_t>(ti_idx)];
         double min_lu = 1e18, max_lu = -1e18, min_lv = 1e18, max_lv = -1e18;
         uint16_t vn_idx = get_or_add_vertnormal(s.plane.normal);
@@ -427,8 +529,8 @@ int main(int argc, char **argv) {
         }
         int32_t lmin_u = static_cast<int32_t>(std::floor(min_lu));
         int32_t lmin_v = static_cast<int32_t>(std::floor(min_lv));
-        int32_t lsz_u = std::clamp(static_cast<int32_t>(std::ceil(max_lu)) - lmin_u, 6, 32);
-        int32_t lsz_v = std::clamp(static_cast<int32_t>(std::ceil(max_lv)) - lmin_v, 6, 32);
+        int32_t lsz_u = std::clamp(static_cast<int32_t>(std::ceil(max_lu)) - lmin_u, 4, 32);
+        int32_t lsz_v = std::clamp(static_cast<int32_t>(std::ceil(max_lv)) - lmin_v, 4, 32);
         bf.lightmapTextureMinsInLuxels[0] = lmin_u;
         bf.lightmapTextureMinsInLuxels[1] = lmin_v;
         bf.lightmapTextureSizeInLuxels[0] = lsz_u;
@@ -441,7 +543,12 @@ int main(int argc, char **argv) {
           edges.push_back(e);
           surfedges.push_back(e_idx);
         }
-        leaffaces.push_back(static_cast<uint16_t>(faces.size()));
+        uint16_t f_idx = static_cast<uint16_t>(faces.size());
+        if (sub_out) {
+          sub_out->face_indices.push_back(f_idx);
+        } else {
+          leaffaces.push_back(f_idx);
+        }
         faces.push_back(bf);
         face_boxes.push_back(fbox);
       }
@@ -464,22 +571,49 @@ int main(int argc, char **argv) {
         world_bounds.expand(sb.mins);
         world_bounds.expand(sb.maxs);
       }
-      add_brush(solid);
+      add_brush(solid, true, sblk, nullptr);
       world_brushes.push_back(std::move(solid));
     }
   }
 
-  // Serialize entity lump text and collect point entity origins for leak check
+  // First pass over entities: merge compile-time world brush entities (func_detail) into world BEFORE submodels!
+  for (const auto *ent : doc.find_blocks("entity")) {
+    std::string ecls;
+    if (auto cls_p = ent->get_property("classname")) {
+      ecls = *cls_p;
+      std::transform(ecls.begin(), ecls.end(), ecls.begin(), ::tolower);
+    }
+    if (ecls == "func_detail") {
+      for (const auto *sblk : ent->find_children("solid")) {
+        BrushSolid solid;
+        if (BrushSolid::from_vmf(*sblk, solid)) {
+          add_brush(solid, true, sblk, nullptr);
+        }
+      }
+    }
+  }
+  world_face_count = faces.size();
+  world_brush_count = bsp_brushes.size();
+
+  // Serialize entity lump text and collect point entities, submodels (*1..*N), cubemaps, overlays & static props
   std::ostringstream ent_lump;
-  auto emit_entity_kv = [&](const VmfBlock &blk, const std::string &override_cls = "") {
+  auto emit_entity_kv = [&](const VmfBlock &blk, const std::string &override_cls = "",
+                            const std::string &override_model = "") {
     ent_lump << "{\n";
+    bool wrote_model = false;
     for (const auto &p : blk.properties) {
       if (p.key == "id") continue;
       if (p.key == "classname" && !override_cls.empty()) {
         ent_lump << "\"classname\" \"" << override_cls << "\"\n";
+      } else if (p.key == "model" && !override_model.empty()) {
+        ent_lump << "\"model\" \"" << override_model << "\"\n";
+        wrote_model = true;
       } else {
         ent_lump << '"' << p.key << "\" \"" << p.value << "\"\n";
       }
+    }
+    if (!override_model.empty() && !wrote_model) {
+      ent_lump << "\"model\" \"" << override_model << "\"\n";
     }
     if (const auto *conns = blk.find_child("connections")) {
       for (const auto &cp : conns->properties) {
@@ -506,11 +640,13 @@ int main(int argc, char **argv) {
 
   std::vector<Vec3> entity_origins;
   for (const auto *ent : doc.find_blocks("entity")) {
+    Vec3 ent_orig{0, 0, 0};
+    bool has_orig = false;
     if (auto orig = ent->get_property("origin")) {
-      Vec3 p;
       std::istringstream iss(*orig);
-      if (iss >> p.x >> p.y >> p.z) {
-        entity_origins.push_back(p);
+      if (iss >> ent_orig.x >> ent_orig.y >> ent_orig.z) {
+        has_orig = true;
+        entity_origins.push_back(ent_orig);
       }
     }
     std::string ecls;
@@ -518,36 +654,123 @@ int main(int argc, char **argv) {
       ecls = *cls_p;
       std::transform(ecls.begin(), ecls.end(), ecls.begin(), ::tolower);
     }
-    auto ent_solids = ent->find_children("solid");
-    bool ent_renders = (ecls.rfind("trigger_", 0) != 0 &&
-                        ecls.find("areaportal") == std::string::npos &&
-                        ecls.find("occluder") == std::string::npos &&
-                        ecls.find("viscluster") == std::string::npos &&
-                        ecls.find("clip") == std::string::npos);
-    for (const auto *sblk : ent_solids) {
-      BrushSolid solid;
-      if (BrushSolid::from_vmf(*sblk, solid)) {
-        add_brush(solid, ent_renders);
-      }
-    }
 
-    // Valve VBSP standard: compile-time brush entities are merged into world & stripped from LUMP_ENTITIES
+    // Already merged into world geometry above
     if (ecls == "func_detail" || ecls == "func_viscluster" || ecls == "func_instance" ||
         ecls == "func_areaportal" || ecls == "func_occluder") {
       continue;
     }
-    if (!ent_solids.empty() && !ent->get_property("model")) {
+
+    // Compile env_cubemap into LUMP_CUBEMAPS (42)
+    if (ecls == "env_cubemap") {
+      BspCubemapSample cm{};
+      cm.origin[0] = static_cast<int32_t>(std::llround(ent_orig.x));
+      cm.origin[1] = static_cast<int32_t>(std::llround(ent_orig.y));
+      cm.origin[2] = static_cast<int32_t>(std::llround(ent_orig.z));
+      if (auto sp = ent->get_property("cubemapsize")) cm.size = std::atoi(sp->c_str());
+      cubemaps.push_back(cm);
       continue;
     }
+
+    // Compile info_overlay into LUMP_OVERLAYS (45)
+    if (ecls == "info_overlay") {
+      auto mat_p = ent->get_property("material");
+      if (mat_p && !mat_p->empty()) {
+        BspOverlay ov{};
+        ov.Id = static_cast<int32_t>(overlays.size());
+        BrushSide tmp_s{};
+        tmp_s.material = *mat_p;
+        ov.TexInfo = get_or_add_texinfo(tmp_s);
+        auto parse3 = [&](const char *k, float dst[3], const Vec3 &def) {
+          dst[0] = static_cast<float>(def.x);
+          dst[1] = static_cast<float>(def.y);
+          dst[2] = static_cast<float>(def.z);
+          if (auto vp = ent->get_property(k)) {
+            std::istringstream vs(*vp);
+            vs >> dst[0] >> dst[1] >> dst[2];
+          }
+        };
+        parse3("BasisOrigin", ov.Origin, ent_orig);
+        parse3("BasisNormal", ov.BasisNormal, {0, 0, 1});
+        parse3("uv0", ov.UVPoints[0], {-32, -32, 0});
+        parse3("uv1", ov.UVPoints[1], {-32, 32, 0});
+        parse3("uv2", ov.UVPoints[2], {32, 32, 0});
+        parse3("uv3", ov.UVPoints[3], {32, -32, 0});
+        if (auto p = ent->get_property("StartU")) ov.U[0] = std::strtof(p->c_str(), nullptr);
+        if (auto p = ent->get_property("EndU")) ov.U[1] = std::strtof(p->c_str(), nullptr);
+        if (auto p = ent->get_property("StartV")) ov.V[0] = std::strtof(p->c_str(), nullptr);
+        if (auto p = ent->get_property("EndV")) ov.V[1] = std::strtof(p->c_str(), nullptr);
+        int render_order = 0;
+        if (auto p = ent->get_property("RenderOrder")) render_order = std::clamp(std::atoi(p->c_str()), 0, 3);
+
+        // Attach to nearest matching world face(s)
+        uint16_t fcnt = 0;
+        for (size_t fi = 0; fi < world_face_count && fcnt < 8; ++fi) {
+          const BBox &fb = face_boxes[fi];
+          if (ov.Origin[0] >= fb.mins.x - 48 && ov.Origin[0] <= fb.maxs.x + 48 &&
+              ov.Origin[1] >= fb.mins.y - 48 && ov.Origin[1] <= fb.maxs.y + 48 &&
+              ov.Origin[2] >= fb.mins.z - 48 && ov.Origin[2] <= fb.maxs.z + 48) {
+            const auto &pl = planes[faces[fi].planenum];
+            float dot = pl.normal[0] * ov.BasisNormal[0] + pl.normal[1] * ov.BasisNormal[1] +
+                        pl.normal[2] * ov.BasisNormal[2];
+            if (dot > 0.7f) {
+              ov.Ofaces[fcnt++] = static_cast<int32_t>(fi);
+            }
+          }
+        }
+        if (fcnt > 0) {
+          ov.FaceCountAndRenderOrder = static_cast<uint16_t>((fcnt & 0x3FFF) | ((render_order & 0x3) << 14));
+          overlays.push_back(ov);
+        }
+      }
+      continue;
+    }
+
+    // Dynamic Brush Entity -> dedicated BspModel (*1, *2, ...) with local pivot & collision leaf!
+    auto ent_solids = ent->find_children("solid");
+    if (!ent_solids.empty()) {
+      bool ent_renders = (ecls.rfind("trigger_", 0) != 0 &&
+                          ecls.find("clip") == std::string::npos);
+      PendingSubmodel sub{};
+      sub.model_idx = static_cast<int32_t>(submodels.size() + 1);
+      sub.firstface = static_cast<int32_t>(faces.size());
+      for (const auto *sblk : ent_solids) {
+        BrushSolid solid;
+        if (BrushSolid::from_vmf(*sblk, solid)) {
+          // Valve VBSP: submodel geometry is stored relative to entity origin (pivot for rotating doors!)
+          if (has_orig) {
+            for (auto &sd : solid.sides) {
+              sd.plane.dist -= sd.plane.normal.dot(ent_orig);
+              for (auto &pt : sd.winding.pts) {
+                pt = pt - ent_orig;
+              }
+            }
+          }
+          BBox sb = solid.bounds();
+          if (sb.valid()) {
+            sub.bounds.expand(sb.mins);
+            sub.bounds.expand(sb.maxs);
+          }
+          add_brush(solid, ent_renders, nullptr, &sub);
+        }
+      }
+      sub.numfaces = static_cast<int32_t>(faces.size()) - sub.firstface;
+      if (!sub.brush_indices.empty()) {
+        std::string mref = "*" + std::to_string(sub.model_idx);
+        submodels.push_back(std::move(sub));
+        emit_entity_kv(*ent, "", mref);
+      }
+      continue;
+    }
+
     // Valve VBSP standard: compile prop_static into LUMP_GAME_LUMP ('sprp' v10), never into LUMP_ENTITIES!
     if (ecls == "prop_static") {
       if (auto mp = ent->get_property("model"); mp && !mp->empty()) {
         RawStaticProp sp{};
         sp.model = *mp;
-        if (auto op = ent->get_property("origin")) {
-          std::istringstream os(*op);
-          os >> sp.origin[0] >> sp.origin[1] >> sp.origin[2];
-        }
+        sp.origin[0] = static_cast<float>(ent_orig.x);
+        sp.origin[1] = static_cast<float>(ent_orig.y);
+        sp.origin[2] = static_cast<float>(ent_orig.z);
         if (auto ap = ent->get_property("angles")) {
           std::istringstream as(*ap);
           as >> sp.angles[0] >> sp.angles[1] >> sp.angles[2];
@@ -643,10 +866,10 @@ int main(int argc, char **argv) {
               [](const SplitCand &a, const SplitCand &b) { return a.weight > b.weight; });
     std::vector<SplitCand> filtered;
     for (const auto &c : split_planes) {
-      if (filtered.size() >= 18) break;
+      if (filtered.size() >= 32) break;
       bool close = false;
       for (const auto &ex : filtered) {
-        if (ex.axis == c.axis && std::abs(ex.coord - c.coord) < 320.0) {
+        if (ex.axis == c.axis && std::abs(ex.coord - c.coord) < 256.0) {
           close = true;
           break;
         }
@@ -715,7 +938,7 @@ int main(int argc, char **argv) {
         if (sp.coord > bmin + 128.0 && sp.coord < bmax - 128.0) break;
         ++p_idx;
       }
-      if (p_idx >= split_planes.size() || cells.size() >= 64) {
+      if (p_idx >= split_planes.size() || cells.size() >= 256) {
         int cid = static_cast<int>(cells.size());
         int leaf_idx = static_cast<int>(leafs.size());
         cells.push_back({box, cid, leaf_idx});
@@ -730,7 +953,7 @@ int main(int argc, char **argv) {
         lf.maxs[1] = static_cast<int16_t>(std::clamp(box.maxs.y, -32767.0, 32767.0));
         lf.maxs[2] = static_cast<int16_t>(std::clamp(box.maxs.z, -32767.0, 32767.0));
         size_t flf = leaffaces.size();
-        for (size_t fi = 0; fi < face_boxes.size() && leaffaces.size() < 65530; ++fi) {
+        for (size_t fi = 0; fi < world_face_count && leaffaces.size() < 65530; ++fi) {
           if (face_boxes[fi].valid() && boxes_overlap(face_boxes[fi], box)) {
             leaffaces.push_back(static_cast<uint16_t>(fi));
           }
@@ -738,7 +961,7 @@ int main(int argc, char **argv) {
         lf.firstleafface = static_cast<uint16_t>(flf);
         lf.numleaffaces = static_cast<uint16_t>(leaffaces.size() - flf);
         size_t flb = leafbrushes.size();
-        for (size_t bi = 0; bi < bsp_brush_boxes.size() && leafbrushes.size() < 65530; ++bi) {
+        for (size_t bi = 0; bi < world_brush_count && leafbrushes.size() < 65530; ++bi) {
           if (bsp_brush_boxes[bi].valid() && boxes_overlap(bsp_brush_boxes[bi], box)) {
             leafbrushes.push_back(static_cast<uint16_t>(bi));
           }
@@ -968,7 +1191,69 @@ int main(int argc, char **argv) {
   }
   models[0].headnode = 0;
   models[0].firstface = 0;
-  models[0].numfaces = static_cast<int32_t>(faces.size());
+  models[0].numfaces = static_cast<int32_t>(world_face_count);
+
+  // Append brush-entity submodels (*1, *2, ...) with dedicated collision leaves & BSP headnodes!
+  for (const auto &sub : submodels) {
+    int32_t sub_leaf_idx = static_cast<int32_t>(leafs.size());
+    BspLeaf slf{};
+    slf.contents = 1;
+    slf.cluster = -1;
+    slf.area_flags = 0;
+    if (sub.bounds.valid()) {
+      slf.mins[0] = static_cast<int16_t>(std::clamp(sub.bounds.mins.x, -32767.0, 32767.0));
+      slf.mins[1] = static_cast<int16_t>(std::clamp(sub.bounds.mins.y, -32767.0, 32767.0));
+      slf.mins[2] = static_cast<int16_t>(std::clamp(sub.bounds.mins.z, -32767.0, 32767.0));
+      slf.maxs[0] = static_cast<int16_t>(std::clamp(sub.bounds.maxs.x, -32767.0, 32767.0));
+      slf.maxs[1] = static_cast<int16_t>(std::clamp(sub.bounds.maxs.y, -32767.0, 32767.0));
+      slf.maxs[2] = static_cast<int16_t>(std::clamp(sub.bounds.maxs.z, -32767.0, 32767.0));
+    }
+    size_t flf = leaffaces.size();
+    for (uint16_t fi : sub.face_indices) {
+      if (leaffaces.size() < 65534) leaffaces.push_back(fi);
+    }
+    slf.firstleafface = static_cast<uint16_t>(flf);
+    slf.numleaffaces = static_cast<uint16_t>(leaffaces.size() - flf);
+    size_t flb = leafbrushes.size();
+    for (uint16_t bi : sub.brush_indices) {
+      if (leafbrushes.size() < 65534) leafbrushes.push_back(bi);
+    }
+    slf.firstleafbrush = static_cast<uint16_t>(flb);
+    slf.numleafbrushes = static_cast<uint16_t>(leafbrushes.size() - flb);
+    leafs.push_back(slf);
+
+    int32_t sub_node_idx = static_cast<int32_t>(nodes.size());
+    BspNode snd{};
+    snd.planenum = 0;
+    snd.children[0] = -(sub_leaf_idx + 1);
+    snd.children[1] = -(sub_leaf_idx + 1);
+    for (int k = 0; k < 3; ++k) {
+      snd.mins[k] = slf.mins[k];
+      snd.maxs[k] = slf.maxs[k];
+    }
+    snd.area = 0;
+    nodes.push_back(snd);
+
+    BspModel sm{};
+    if (sub.bounds.valid()) {
+      sm.mins[0] = static_cast<float>(sub.bounds.mins.x);
+      sm.mins[1] = static_cast<float>(sub.bounds.mins.y);
+      sm.mins[2] = static_cast<float>(sub.bounds.mins.z);
+      sm.maxs[0] = static_cast<float>(sub.bounds.maxs.x);
+      sm.maxs[1] = static_cast<float>(sub.bounds.maxs.y);
+      sm.maxs[2] = static_cast<float>(sub.bounds.maxs.z);
+    }
+    sm.headnode = sub_node_idx;
+    sm.firstface = sub.firstface;
+    sm.numfaces = sub.numfaces;
+    models.push_back(sm);
+  }
+  if (!submodels.empty() || !disp_infos.empty() || !cubemaps.empty() || !overlays.empty()) {
+    std::cout << "Compiled " << submodels.size() << " brush submodel(s), "
+              << disp_infos.size() << " displacement(s), "
+              << cubemaps.size() << " cubemap(s), "
+              << overlays.size() << " overlay(s)\n";
+  }
 
   BspFile bsp;
   std::string ent_str = ent_lump.str();
@@ -1016,14 +1301,25 @@ int main(int argc, char **argv) {
   bsp.set_lump_vec(LUMP_BRUSHSIDES, bsp_brushsides);
   bsp.set_lump_vec(LUMP_AREAS, areas);
   bsp.set_lump_vec(LUMP_AREAPORTALS, areaportals);
+  if (!disp_infos.empty()) {
+    bsp.set_lump_vec(LUMP_DISPINFO, disp_infos);
+    bsp.set_lump_vec(LUMP_DISP_VERTS, disp_verts);
+    bsp.set_lump_vec(LUMP_DISP_TRIS, disp_tris);
+  }
   bsp.set_lump_vec(LUMP_ORIGINALFACES, faces);
   bsp.set_lump_vec(LUMP_VERTNORMALS, vertnormals);
   bsp.set_lump_vec(LUMP_VERTNORMALINDICES, vertnormalindices);
   if (!game_lump_bytes.empty()) {
     bsp.lumps[LUMP_GAME_LUMP] = std::move(game_lump_bytes);
   }
+  if (!cubemaps.empty()) {
+    bsp.set_lump_vec(LUMP_CUBEMAPS, cubemaps);
+  }
   bsp.lumps[LUMP_TEXDATA_STRING_DATA].assign(texdata_string_data.begin(), texdata_string_data.end());
   bsp.set_lump_vec(LUMP_TEXDATA_STRING_TABLE, texdata_string_table);
+  if (!overlays.empty()) {
+    bsp.set_lump_vec(LUMP_OVERLAYS, overlays);
+  }
   bsp.set_lump_vec(LUMP_LEAFMINDISTTOWATER, leaf_water_dist);
   bsp.set_lump_vec(LUMP_LEAF_AMBIENT_INDEX, leaf_amb_idx);
   bsp.set_lump_vec(LUMP_LEAF_AMBIENT_INDEX_HDR, leaf_amb_idx);

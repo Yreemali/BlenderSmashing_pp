@@ -362,6 +362,7 @@ int main(int argc, char **argv) {
   bool final_rad = false;
   bool write_ldr = true;
   bool write_hdr = false;
+  int bounce_count = -1;  // -1 = auto (0 for -fast, 2 for normal, 4 for -final)
   int num_threads = std::max(1u, std::thread::hardware_concurrency());
 
   for (int i = 1; i < argc; ++i) {
@@ -379,11 +380,16 @@ int main(int argc, char **argv) {
     } else if (arg == "-both") {
       write_ldr = true;
       write_hdr = true;
+    } else if (arg == "-bounce" && i + 1 < argc) {
+      bounce_count = std::clamp(std::atoi(argv[++i]), 0, 16);
     } else if (arg == "-threads" && i + 1 < argc) {
       num_threads = std::max(1, std::atoi(argv[++i]));
     } else if (!arg.empty() && arg[0] != '-') {
       bsp_path = arg;
     }
+  }
+  if (bounce_count < 0) {
+    bounce_count = fast_rad ? 0 : (final_rad ? 4 : 2);
   }
   if (bsp_path.empty()) {
     std::cerr << "Usage: vrad [-ldr|-hdr|-both] [-fast|-final] [-threads N] <map.bsp>\n";
@@ -640,10 +646,13 @@ int main(int argc, char **argv) {
     for (auto &th : threads) th.join();
   }
 
-  // Pass 2: 1-Bounce Radiosity Global Illumination (adds warm/cool indirect bounce from lit surfaces!)
-  if (!fast_rad) {
+  // Multi-Bounce Radiosity Global Illumination (default: 2 bounces normal, 4 bounces -final)
+  for (int b_iter = 0; b_iter < bounce_count; ++b_iter) {
+    std::vector<Vec3f> prev_avg(faces.size());
+    for (size_t fi = 0; fi < faces.size(); ++fi) prev_avg[fi] = face_luxels[fi].avg;
+    const float bounce_gain = (b_iter == 0) ? 0.30f : 0.16f;
     next_face.store(0);
-    auto pass2_worker = [&]() {
+    auto bounce_worker = [&]() {
       while (true) {
         size_t fi = next_face.fetch_add(1);
         if (fi >= faces.size()) break;
@@ -659,10 +668,9 @@ int main(int argc, char **argv) {
           int hf = -1;
           float ht = 0;
           if (bvh.intersect(origin, wd, 2.0f, 768.0f, hf, ht, static_cast<int>(fi)) && hf >= 0) {
-            const auto &hfl = face_luxels[static_cast<size_t>(hf)];
-            if (!hfl.skip) {
+            if (!face_luxels[static_cast<size_t>(hf)].skip) {
               float w = 1.0f - (ht / 768.0f) * 0.5f;
-              bounce = bounce + hfl.avg * (0.28f * w);
+              bounce = bounce + prev_avg[static_cast<size_t>(hf)] * (bounce_gain * w);
             }
           }
         }
@@ -676,7 +684,7 @@ int main(int argc, char **argv) {
       }
     };
     std::vector<std::thread> threads;
-    for (int t = 0; t < num_threads; ++t) threads.emplace_back(pass2_worker);
+    for (int t = 0; t < num_threads; ++t) threads.emplace_back(bounce_worker);
     for (auto &th : threads) th.join();
   }
 

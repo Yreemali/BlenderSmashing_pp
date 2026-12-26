@@ -41,8 +41,10 @@ enum BspLumpId : size_t {
   LUMP_DISP_VERTS = 33,
   LUMP_GAME_LUMP = 35,
   LUMP_PAKFILE = 40,
+  LUMP_CUBEMAPS = 42,
   LUMP_TEXDATA_STRING_DATA = 43,
   LUMP_TEXDATA_STRING_TABLE = 44,
+  LUMP_OVERLAYS = 45,
   LUMP_LEAFMINDISTTOWATER = 47,
   LUMP_DISP_TRIS = 48,
   LUMP_LEAF_AMBIENT_INDEX_HDR = 51,
@@ -227,9 +229,58 @@ struct BspStaticPropV10 {
   uint32_t diffuseModulation = 0xFFFFFFFFu;
   uint32_t flagsEx = 0;
 };
+struct BspDispInfo {
+  float startPosition[3] = {0, 0, 0};
+  int32_t DispVertStart = 0;
+  int32_t DispTriStart = 0;
+  int32_t power = 2;
+  int32_t minTess = 0;
+  float smoothingAngle = 0.0f;
+  int32_t contents = 1;
+  uint16_t MapFace = 0;
+  int32_t LightmapAlphaStart = 0;
+  int32_t LightmapSamplePositionStart = 0;
+  uint8_t neighbors[90] = {};  // EdgeNeighbors (48B) + CornerNeighbors (42B); initialize edge m_iNeighbor=0xFFFF
+  uint32_t AllowedVerts[10] = {
+      0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu,
+      0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu,
+  };
+};
+
+struct BspDispVert {
+  float vec[3] = {0, 0, 1};
+  float dist = 0.0f;
+  float alpha = 0.0f;
+};
+
+struct BspDispTri {
+  uint16_t tags = 0x0001;  // DISPTRI_TAG_SURFACE | WALKABLE
+};
+
+struct BspCubemapSample {
+  int32_t origin[3] = {0, 0, 0};
+  int32_t size = 0;
+};
+
+struct BspOverlay {
+  int32_t Id = 0;
+  int16_t TexInfo = 0;
+  uint16_t FaceCountAndRenderOrder = 0;
+  int32_t Ofaces[64] = {};
+  float U[2] = {0.0f, 1.0f};
+  float V[2] = {0.0f, 1.0f};
+  float UVPoints[4][3] = {};
+  float Origin[3] = {0, 0, 0};
+  float BasisNormal[3] = {0, 0, 1};
+};
 #pragma pack(pop)
 static_assert(sizeof(BspGameLumpEntry) == 16, "BspGameLumpEntry must be 16 bytes");
 static_assert(sizeof(BspStaticPropV10) == 72, "BspStaticPropV10 must be 72 bytes");
+static_assert(sizeof(BspDispInfo) == 176, "BspDispInfo must be 176 bytes");
+static_assert(sizeof(BspDispVert) == 20, "BspDispVert must be 20 bytes");
+static_assert(sizeof(BspDispTri) == 2, "BspDispTri must be 2 bytes");
+static_assert(sizeof(BspCubemapSample) == 16, "BspCubemapSample must be 16 bytes");
+static_assert(sizeof(BspOverlay) == 352, "BspOverlay must be 352 bytes");
 
 struct BspFile {
   int32_t version = kBspVersion;
