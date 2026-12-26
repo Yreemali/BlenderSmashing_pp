@@ -77,6 +77,23 @@ class RunMapDialog : public QDialog {
   QProcess *proc_ = nullptr;
 };
 
+// Ctrl+M: Exact Transform Dialog (Move / Rotate / Scale by exact numbers)
+class TransformDialog : public QDialog {
+  Q_OBJECT
+ public:
+  TransformDialog(MapDocument *doc, QWidget *parent = nullptr);
+
+ signals:
+  void documentChanged();
+
+ private:
+  MapDocument *doc_ = nullptr;
+  QComboBox *mode_combo_ = nullptr;
+  QLineEdit *x_edit_ = nullptr;
+  QLineEdit *y_edit_ = nullptr;
+  QLineEdit *z_edit_ = nullptr;
+};
+
 // Ctrl+K: Modern Command Palette
 class CommandPaletteDialog : public QDialog {
   Q_OBJECT

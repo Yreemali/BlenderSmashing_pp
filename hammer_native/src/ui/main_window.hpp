@@ -8,12 +8,14 @@
 #include <QLabel>
 #include <QLineEdit>
 #include <QMainWindow>
+#include <QSpinBox>
 #include <QSplitter>
+#include <QStackedWidget>
 #include <QTreeWidget>
 
 namespace hammer {
 
-// Clean-room mirror of Valve Hammer's CMainFrame (4-viewport 2x2 CAD + MapTools + VisGroups + Texture Bar)
+// Clean-room mirror of Valve Hammer's CMainFrame (Hammer++ icon toolbars, compact right sidebar, 4-viewport GPU CAD)
 class MainWindow : public QMainWindow {
   Q_OBJECT
  public:
@@ -22,16 +24,21 @@ class MainWindow : public QMainWindow {
  private:
   void setup_menus();
   void setup_toolbars();
-  void setup_docks();
-  void apply_dark_hammer_theme();
+  QWidget *create_right_sidebar();
+  void apply_hammerpp_theme();
 
+  void show_viewport_context_menu(const QPoint &global_pos);
   void refresh_all_views();
-  void refresh_visgroups_tree();
+  void refresh_visgroups_trees();
   void refresh_status_bar();
+  void update_texture_preview();
   void set_active_tool(ToolMode mode);
+
   void open_vmf_dialog();
   void save_vmf_dialog(bool save_as);
   void import_obj_dialog();
+  void open_transform_dialog();
+  void open_hollow_dialog();
   void open_command_palette();
 
   MapDocument doc_;
@@ -44,10 +51,18 @@ class MainWindow : public QMainWindow {
   QSplitter *split_bot_ = nullptr;
   bool maximized_3d_ = false;
 
-  QTreeWidget *visgroup_tree_ = nullptr;
+  // Compact Hammer++ Right Sidebar controls
+  QTreeWidget *auto_vg_tree_ = nullptr;
+  QTreeWidget *user_vg_tree_ = nullptr;
   QLineEdit *mat_edit_ = nullptr;
   QLabel *mat_thumb_ = nullptr;
+  QStackedWidget *obj_bar_stack_ = nullptr;
+  QComboBox *prim_combo_ = nullptr;
+  QSpinBox *prim_faces_spin_ = nullptr;
   QComboBox *ent_class_combo_ = nullptr;
+
+  // Status bar
+  QLabel *status_coords_ = nullptr;
   QLabel *status_sel_ = nullptr;
   QLabel *status_grid_ = nullptr;
   QLabel *status_tool_ = nullptr;

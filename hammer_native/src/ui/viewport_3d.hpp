@@ -11,7 +11,7 @@
 
 namespace hammer {
 
-// Clean-room mirror of Valve Hammer's CMapView3D (OpenGL 3.3 Core, 144 FPS, native Hammer camera!)
+// Clean-room mirror of Valve Hammer's CMapView3D (OpenGL 3.3 Core, MDL models, Skybox, 3D Gizmo!)
 class Viewport3D : public QOpenGLWidget, protected QOpenGLFunctions_3_3_Core {
   Q_OBJECT
  public:
@@ -20,16 +20,15 @@ class Viewport3D : public QOpenGLWidget, protected QOpenGLFunctions_3_3_Core {
 
   void set_render_mode(RenderMode3D m) { mode_ = m; update(); }
   RenderMode3D render_mode() const { return mode_; }
-  void set_show_grid(bool s) { show_grid_ = s; update(); }
-  void set_show_io_links(bool s) { show_io_links_ = s; update(); }
   void focus_on(const source_core::Vec3 &target);
-
   QImage get_material_thumbnail(const std::string &material);
 
  signals:
   void documentChanged();
   void selectionChanged();
+  void cameraMoved();
   void statusMessage(const QString &msg);
+  void contextMenuRequested(const QPoint &global_pos);
 
  protected:
   void initializeGL() override;
@@ -50,17 +49,13 @@ class Viewport3D : public QOpenGLWidget, protected QOpenGLFunctions_3_3_Core {
                               source_core::Vec3 &up) const;
   void build_mvp(float out_mvp[16]) const;
   void screen_ray(const QPointF &pos, source_core::Vec3 &out_orig, source_core::Vec3 &out_dir) const;
+  int hit_test_gizmo(const QPointF &screen_pos) const;
+  double project_ray_onto_axis(const QPointF &screen_pos, const source_core::Vec3 &origin, int axis) const;
   void set_mouselook(bool active);
 
   MapDocument *doc_ = nullptr;
   GlSceneRenderer renderer_;
   RenderMode3D mode_ = RenderMode3D::TexturedShaded;
-  bool show_grid_ = true;
-  bool show_io_links_ = true;
-
-  source_core::Vec3 cam_pos_{-380.0, -380.0, 260.0};
-  double yaw_deg_ = 45.0;
-  double pitch_deg_ = -25.0;
   double fov_deg_ = 70.0;
 
   bool mmb_look_ = false;
@@ -71,6 +66,13 @@ class Viewport3D : public QOpenGLWidget, protected QOpenGLFunctions_3_3_Core {
   QTimer *fly_timer_ = nullptr;
   QElapsedTimer frame_timer_;
   float fps_ = 60.0f;
+
+  // Interactive 3D Gizmo drag state
+  int hovered_gizmo_axis_ = -1;
+  int dragging_gizmo_axis_ = -1;
+  source_core::Vec3 gizmo_origin_{};
+  double gizmo_last_snapped_ = 0.0;
+  double gizmo_total_delta_ = 0.0;
 };
 
 }  // namespace hammer

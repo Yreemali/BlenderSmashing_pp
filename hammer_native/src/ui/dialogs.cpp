@@ -363,6 +363,61 @@ void RunMapDialog::run_next_step() {
   proc_->start(st.program, st.args);
 }
 
+// ---- TransformDialog (Ctrl+M) ----
+TransformDialog::TransformDialog(MapDocument *doc, QWidget *parent)
+    : QDialog(parent), doc_(doc) {
+  setWindowTitle("Трансформация / Transform (Ctrl+M)");
+  resize(320, 200);
+  auto *lay = new QVBoxLayout(this);
+  auto *form = new QFormLayout();
+  mode_combo_ = new QComboBox();
+  mode_combo_->addItems({"Move (HU)", "Rotate (Degrees)", "Scale (Factor)"});
+  x_edit_ = new QLineEdit("0");
+  y_edit_ = new QLineEdit("0");
+  z_edit_ = new QLineEdit("0");
+  form->addRow("Mode:", mode_combo_);
+  form->addRow("X:", x_edit_);
+  form->addRow("Y:", y_edit_);
+  form->addRow("Z:", z_edit_);
+  lay->addLayout(form);
+
+  connect(mode_combo_, &QComboBox::currentIndexChanged, this, [this](int idx) {
+    QString def = (idx == 2) ? "1.0" : "0";
+    x_edit_->setText(def); y_edit_->setText(def); z_edit_->setText(def);
+  });
+
+  auto *btns = new QDialogButtonBox(QDialogButtonBox::Ok | QDialogButtonBox::Cancel);
+  connect(btns, &QDialogButtonBox::accepted, this, [this]() {
+    if (!doc_ || !doc_->has_selection()) { accept(); return; }
+    double x = x_edit_->text().toDouble();
+    double y = y_edit_->text().toDouble();
+    double z = z_edit_->text().toDouble();
+    int m = mode_combo_->currentIndex();
+    doc_->push_undo("Transform");
+    if (m == 0) {
+      doc_->translate_selection({x, y, z}, doc_->texture_lock);
+    } else if (m == 1) {
+      auto piv = doc_->selection_bounds().center();
+      if (std::abs(x) > 1e-4) doc_->rotate_selection(0, x, piv);
+      if (std::abs(y) > 1e-4) doc_->rotate_selection(1, y, piv);
+      if (std::abs(z) > 1e-4) doc_->rotate_selection(2, z, piv);
+    } else {
+      auto old_b = doc_->selection_bounds();
+      auto c = old_b.center();
+      auto hs = old_b.size() * 0.5;
+      source_core::BBox nb{
+          {c.x - hs.x * std::max(0.05, x), c.y - hs.y * std::max(0.05, y), c.z - hs.z * std::max(0.05, z)},
+          {c.x + hs.x * std::max(0.05, x), c.y + hs.y * std::max(0.05, y), c.z + hs.z * std::max(0.05, z)},
+      };
+      doc_->scale_selection(old_b, nb);
+    }
+    emit documentChanged();
+    accept();
+  });
+  connect(btns, &QDialogButtonBox::rejected, this, &QDialog::reject);
+  lay->addWidget(btns);
+}
+
 // ---- CommandPaletteDialog (Ctrl+K) ----
 CommandPaletteDialog::CommandPaletteDialog(const std::vector<Entry> &entries, QWidget *parent)
     : QDialog(parent), entries_(entries) {

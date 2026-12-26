@@ -22,12 +22,24 @@ namespace hammer {
 
 enum class ToolMode {
   Select = 0,
+  Magnify,
   Camera,
   Entity,
   Block,
   TextureApply,
+  Decal,
+  Overlay,
   Clip,
   Vertex,
+};
+
+enum class PrimitiveType {
+  Block = 0,
+  Wedge,
+  Cylinder,
+  Spike,
+  Sphere,
+  Arch,
 };
 
 enum class ClipKeepMode {
@@ -46,7 +58,6 @@ struct UserVisGroup {
 struct MapSolidItem {
   int id = 0;
   source_core::BrushSolid brush;
-  // Side index -> Displacement (if side has dispinfo)
   std::map<size_t, source_core::Displacement> disps;
   int owner_entity_id = -1;  // -1 = worldspawn, >0 = brush entity ID
   int user_visgroup_id = -1;
@@ -86,9 +97,9 @@ struct DocSnapshot {
 struct PickHit {
   bool hit = false;
   double dist = 1e30;
-  int solid_index = -1;   // index into MapDocument::solids
-  int side_index = -1;    // face index on brush
-  int entity_index = -1;  // index into MapDocument::entities (for point entities)
+  int solid_index = -1;
+  int side_index = -1;
+  int entity_index = -1;
   source_core::Vec3 hit_point{};
   source_core::Vec3 hit_normal{0, 0, 1};
 };
@@ -109,6 +120,12 @@ class MapDocument {
   bool undo();
   bool redo();
 
+  // Clipboard (Ctrl+C / Ctrl+X / Ctrl+V)
+  void copy_selection();
+  void cut_selection();
+  void paste_clipboard();
+  bool has_clipboard() const { return !clip_solids_.empty() || !clip_entities_.empty(); }
+
   // VisGroups (Auto + User)
   bool is_solid_visible(const MapSolidItem &s) const;
   bool is_entity_visible(const MapEntityItem &e) const;
@@ -116,31 +133,50 @@ class MapDocument {
   bool is_auto_visgroup_visible(const std::string &name) const;
   int create_user_visgroup(const std::string &name, uint8_t r, uint8_t g, uint8_t b);
   void assign_selection_to_visgroup(int vg_id);
+  void select_visgroup(const std::string &auto_name, int user_vg_id);
+  size_t count_auto_visgroup(const std::string &name) const;
+  size_t count_user_visgroup(int vg_id) const;
 
   // Selection
   void clear_selection();
   bool has_selection() const;
   source_core::BBox selection_bounds() const;
   size_t selected_count() const;
+  void select_in_box_2d(double u0, double v0, double u1, double v1, int ax_u, int ax_v, bool add);
 
-  // Editing operations (CSG / native half-space planes)
+  // Brush & Entity creation
   int create_box_brush(const source_core::Vec3 &mins, const source_core::Vec3 &maxs,
                        const std::string &material);
+  int create_primitive(PrimitiveType type, const source_core::Vec3 &mins,
+                       const source_core::Vec3 &maxs, int sides, const std::string &material);
   int create_point_entity(const std::string &classname, const source_core::Vec3 &origin);
   void add_imported_brushes(std::vector<source_core::BrushSolid> brushes,
                             const std::string &visgroup_name = "Imported Meshes");
+
+  // Transforms & CSG operations
   void translate_selection(const source_core::Vec3 &delta, bool lock_texture = true);
   void scale_selection(const source_core::BBox &old_box, const source_core::BBox &new_box);
+  void rotate_selection(int axis, double angle_deg, const source_core::Vec3 &pivot);
+  void skew_selection(int axis_move, int axis_ref, double shear_amount,
+                      const source_core::Vec3 &pivot);
+  void flip_selection(int axis);
   int clip_selection(const source_core::Plane &clip_plane, ClipKeepMode mode,
                      const std::string &cap_material = "TOOLS/TOOLSNODRAW");
+  int make_hollow(double wall_thickness);
+  int carve_selection();
   void tie_selection_to_entity(const std::string &classname);
   void move_selection_to_world();
   void duplicate_selection(const source_core::Vec3 &offset);
   void delete_selection();
   void hide_selection();
+  void hide_unselected();
   void unhide_all();
   void apply_material_to_selection(const std::string &material);
   void apply_material_to_face(int solid_index, int side_index, const std::string &material);
+
+  // Diagnostics overlays (.prt portals & .lin pointfile)
+  bool load_portal_file(const std::string &prt_path);
+  bool load_pointfile_file(const std::string &lin_path);
 
   // Picking (3D ray & 2D ortho)
   PickHit pick_ray(const source_core::Vec3 &origin, const source_core::Vec3 &dir) const;
@@ -153,7 +189,6 @@ class MapDocument {
   double snap(double val) const;
   source_core::Vec3 snap_vec(const source_core::Vec3 &v) const;
 
-  // Dirty notification
   void mark_geometry_dirty() { ++geometry_revision; modified = true; }
   void mark_selection_dirty() { ++selection_revision; }
 
@@ -166,10 +201,26 @@ class MapDocument {
   std::vector<UserVisGroup> user_visgroups;
   std::map<std::string, bool> auto_visgroups;
 
+  // Diagnostics geometry
+  std::vector<std::vector<source_core::Vec3>> portal_windings;
+  std::vector<source_core::Vec3> pointfile_pts;
+
+  // Shared 3D camera state (rendered as camera frustum in all 2D viewports!)
+  source_core::Vec3 cam_pos{-380.0, -380.0, 260.0};
+  double cam_yaw_deg = 45.0;
+  double cam_pitch_deg = -25.0;
+
   int next_id = 1;
   double grid_size = 16.0;
   bool snap_to_grid = true;
   bool texture_lock = true;
+  bool show_2d_grid = true;
+  bool show_3d_grid = true;
+  bool show_models = true;
+  bool show_helpers = true;
+  bool show_io_links = true;
+  bool show_portals = false;
+  bool show_pointfile = true;
   bool modified = false;
   uint64_t geometry_revision = 1;
   uint64_t selection_revision = 1;
@@ -177,17 +228,21 @@ class MapDocument {
   std::string current_material = "DEV/DEV_MEASUREGENERIC01B";
   std::string current_entity_class = "info_player_start";
   ToolMode active_tool = ToolMode::Select;
+  PrimitiveType active_primitive = PrimitiveType::Block;
+  int primitive_faces = 8;
+  double last_brush_z0 = 0.0;
+  double last_brush_z1 = 128.0;
   ClipKeepMode clip_keep_mode = ClipKeepMode::KeepBoth;
 
-  // Live block-creation / clip-tool preview state shared across 2D & 3D viewports
+  // Live previews shared across 2D & 3D viewports
   bool has_block_preview = false;
   source_core::BBox block_preview_box;
   bool has_clip_preview = false;
   source_core::Vec3 clip_p0{}, clip_p1{};
   int clip_axis_u = 0, clip_axis_v = 1;
 
-  // Mounted Source Engine assets (VPK, GMA, loose game dirs)
   source_core::AssetManager assets;
+  source_core::FgdDatabase fgd;
   void auto_mount_game_assets();
 
  private:
@@ -197,9 +252,13 @@ class MapDocument {
   static std::string classify_entity_visgroup(const std::string &cls, bool is_brush);
   void assign_solid_wire_color(MapSolidItem &item) const;
   source_core::VmfDocument build_vmf_document() const;
+  void transform_selected_brush_planes(const std::function<source_core::Vec3(const source_core::Vec3 &)> &fn,
+                                       bool invert_winding = false);
 
   std::deque<DocSnapshot> undo_stack_;
   std::deque<DocSnapshot> redo_stack_;
+  std::vector<MapSolidItem> clip_solids_;
+  std::vector<MapEntityItem> clip_entities_;
 };
 
 }  // namespace hammer
