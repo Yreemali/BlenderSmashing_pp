@@ -413,11 +413,14 @@ int main(int argc, char **argv) {
 
   // ==================== STAGE 2: Valve PortalSort + Exact Unlimited-Depth PortalFlow ====================
   if (!fast_vis && n_portals > 0) {
-    // Sort portals by nummightsee ascending so simpler portals finish first and tighten downstream mightsee!
+    // Sort portals deterministically by nummightsee ascending (tie-break by portal index)
     std::vector<size_t> sorted_portals(n_portals);
     std::iota(sorted_portals.begin(), sorted_portals.end(), 0);
     std::sort(sorted_portals.begin(), sorted_portals.end(), [&](size_t a, size_t b) {
-      return dir_portals[a]->nummightsee < dir_portals[b]->nummightsee;
+      if (dir_portals[a]->nummightsee != dir_portals[b]->nummightsee) {
+        return dir_portals[a]->nummightsee < dir_portals[b]->nummightsee;
+      }
+      return a < b;
     });
 
     std::atomic<size_t> next_sorted{0};
@@ -430,7 +433,8 @@ int main(int argc, char **argv) {
         std::vector<uint64_t> pvis(n_words, 0ull);
         bitset_set(pvis, src.to_cluster);
 
-        // Exact unlimited-depth RecursiveLeafFlow with mightsee bitset intersection pruning
+        // Exact unlimited-depth RecursiveLeafFlow using immutable Stage-1 mightsee bitsets
+        // (guarantees 100% bit-exact deterministic PVS across any -threads N!)
         auto recurse = [&](auto &&self, int leaf_num, const PolyWinding &source_w,
                            const PolyWinding &pass_w, const std::vector<uint64_t> &cur_might,
                            int depth) -> void {
@@ -438,8 +442,7 @@ int main(int argc, char **argv) {
             const DirPortal &np = *dir_portals[npi];
             if (!bitset_get(cur_might, np.to_cluster)) continue;
 
-            // Intersect current `might` with either exact finished `visbits` or `mightsee` of target portal!
-            const auto &np_bits = np.done.load(std::memory_order_acquire) ? np.visbits : np.mightsee;
+            const auto &np_bits = np.mightsee;
             std::vector<uint64_t> next_might(n_words, 0ull);
             bool has_new = false;
             for (size_t w = 0; w < n_words; ++w) {

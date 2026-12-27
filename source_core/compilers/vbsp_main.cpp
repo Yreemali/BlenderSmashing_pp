@@ -1674,7 +1674,11 @@ int main(int argc, char **argv) {
       }
     }
     std::sort(split_planes.begin(), split_planes.end(),
-              [](const SplitCand &a, const SplitCand &b) { return a.weight > b.weight; });
+              [](const SplitCand &a, const SplitCand &b) {
+                if (a.weight != b.weight) return a.weight > b.weight;
+                if (a.axis != b.axis) return a.axis < b.axis;
+                return a.coord < b.coord;
+              });
     std::vector<SplitCand> filtered;
     for (const auto &c : split_planes) {
       if (filtered.size() >= 32) break;
