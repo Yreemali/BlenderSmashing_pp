@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cctype>
+#include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
@@ -551,9 +552,11 @@ bool MdlModel::load_from_memory(const std::vector<uint8_t> &mdl_bytes,
   const uint8_t *d = mdl_bytes.data();
   size_t n = mdl_bytes.size();
 
-  int32_t ver = 0;
+  int32_t ver = 0, csum = 0;
   read_pod(d, n, 4, ver);
+  read_pod(d, n, 8, csum);
   out.version = ver;
+  out.checksum = csum;
 
   char name_buf[65] = {};
   std::memcpy(name_buf, d + 12, 64);
@@ -600,6 +603,9 @@ bool MdlModel::load_from_memory(const std::vector<uint8_t> &mdl_bytes,
     }
   }
 
+  // Track per-vertex fixup LOD level so LOD 1..7 VTX meshes resolve exact VVD vertices for .vhv generation
+  std::vector<int32_t> vert_fixup_lod;
+
   // Parse VVD (IDSV) vertices with full LOD 0 vertexFileFixup_t support
   if (vvd_bytes.size() >= 64 && std::memcmp(vvd_bytes.data(), "IDSV", 4) == 0) {
     const uint8_t *vd = vvd_bytes.data();
@@ -624,7 +630,10 @@ bool MdlModel::load_from_memory(const std::vector<uint8_t> &mdl_bytes,
 
     if (num_fixups > 0 && fixup_off > 0 &&
         static_cast<size_t>(fixup_off) + static_cast<size_t>(num_fixups) * 12 <= vn) {
-      if (num_lod0 > 0) out.vertices.reserve(static_cast<size_t>(num_lod0));
+      if (num_lod0 > 0) {
+        out.vertices.reserve(static_cast<size_t>(num_lod0));
+        vert_fixup_lod.reserve(static_cast<size_t>(num_lod0));
+      }
       for (int32_t f = 0; f < num_fixups; ++f) {
         size_t fo = static_cast<size_t>(fixup_off) + static_cast<size_t>(f) * 12;
         int32_t f_lod = 0, f_src = 0, f_cnt = 0;
@@ -636,6 +645,7 @@ bool MdlModel::load_from_memory(const std::vector<uint8_t> &mdl_bytes,
             MdlVertex mv{};
             if (read_vvd_vert(f_src + k, mv)) {
               out.vertices.push_back(mv);
+              vert_fixup_lod.push_back(f_lod);
             }
           }
         }
@@ -722,112 +732,135 @@ bool MdlModel::load_from_memory(const std::vector<uint8_t> &mdl_bytes,
           read_pod(xd, xn, mo, num_lods);
           read_pod(xd, xn, mo + 4, lod_off);
           if (num_lods <= 0) continue;
-          // LOD 0
-          size_t lo = mo + static_cast<size_t>(lod_off);
-          if (lo + 12 > xn) continue;
-          int32_t num_meshes = 0, mesh_off = 0;
-          read_pod(xd, xn, lo, num_meshes);
-          read_pod(xd, xn, lo + 4, mesh_off);
-          for (int32_t ms = 0; ms < num_meshes; ++ms) {
-            MdlMeshInfo minfo{};
-            if (bp < static_cast<int32_t>(mdl_meshes.size()) &&
-                m < static_cast<int32_t>(mdl_meshes[bp].size()) &&
-                ms < static_cast<int32_t>(mdl_meshes[bp][m].size())) {
-              minfo = mdl_meshes[bp][m][ms];
-            }
-            size_t mso = lo + static_cast<size_t>(mesh_off) + static_cast<size_t>(ms) * 9;
-            if (mso + 9 > xn) break;
-            int32_t num_sg = 0, sg_off = 0;
-            read_pod(xd, xn, mso, num_sg);
-            read_pod(xd, xn, mso + 4, sg_off);
-            for (int32_t sg = 0; sg < num_sg; ++sg) {
-              size_t sgo = mso + static_cast<size_t>(sg_off) + static_cast<size_t>(sg) * sg_stride;
-              if (sgo + 25 > xn) break;
-              int32_t sg_num_v = 0, sg_v_off = 0, sg_num_i = 0, sg_i_off = 0;
-              int32_t sg_num_st = 0, sg_st_off = 0;
-              read_pod(xd, xn, sgo + 0, sg_num_v);
-              read_pod(xd, xn, sgo + 4, sg_v_off);
-              read_pod(xd, xn, sgo + 8, sg_num_i);
-              read_pod(xd, xn, sgo + 12, sg_i_off);
-              read_pod(xd, xn, sgo + 16, sg_num_st);
-              read_pod(xd, xn, sgo + 20, sg_st_off);
-              size_t v_base = sgo + static_cast<size_t>(sg_v_off);
-              size_t i_base = sgo + static_cast<size_t>(sg_i_off);
-              if (sg_num_v <= 0 || sg_num_i < 3) continue;
-              if (v_base + static_cast<size_t>(sg_num_v) * 9 > xn ||
-                  i_base + static_cast<size_t>(sg_num_i) * 2 > xn) {
-                continue;
+          // Collect exact VHV mesh vertex lists across ALL LODs (matching Valve .vhv v2 MeshHeader_t order)
+          for (int32_t lod = 0; lod < num_lods && lod < 8; ++lod) {
+            size_t lo = mo + static_cast<size_t>(lod_off) + static_cast<size_t>(lod) * 12;
+            if (lo + 12 > xn) break;
+            int32_t num_meshes = 0, mesh_off = 0;
+            read_pod(xd, xn, lo, num_meshes);
+            read_pod(xd, xn, lo + 4, mesh_off);
+            // Build LOD-specific fixup indirection table if VVD had fixups
+            std::vector<uint32_t> lod_vmap;
+            if (lod > 0 && !vert_fixup_lod.empty()) {
+              for (uint32_t vi = 0; vi < static_cast<uint32_t>(vert_fixup_lod.size()); ++vi) {
+                if (vert_fixup_lod[vi] >= lod) lod_vmap.push_back(vi);
               }
+            }
+            for (int32_t ms = 0; ms < num_meshes; ++ms) {
+              MdlMeshInfo minfo{};
+              if (bp < static_cast<int32_t>(mdl_meshes.size()) &&
+                  m < static_cast<int32_t>(mdl_meshes[bp].size()) &&
+                  ms < static_cast<int32_t>(mdl_meshes[bp][m].size())) {
+                minfo = mdl_meshes[bp][m][ms];
+              }
+              size_t mso = lo + static_cast<size_t>(mesh_off) + static_cast<size_t>(ms) * 9;
+              if (mso + 9 > xn) break;
+              int32_t num_sg = 0, sg_off = 0;
+              read_pod(xd, xn, mso, num_sg);
+              read_pod(xd, xn, mso + 4, sg_off);
+              MdlVhvMesh vhv_m;
+              vhv_m.lod = lod;
+              for (int32_t sg = 0; sg < num_sg; ++sg) {
+                size_t sgo = mso + static_cast<size_t>(sg_off) + static_cast<size_t>(sg) * sg_stride;
+                if (sgo + 25 > xn) break;
+                int32_t sg_num_v = 0, sg_v_off = 0, sg_num_i = 0, sg_i_off = 0;
+                int32_t sg_num_st = 0, sg_st_off = 0;
+                read_pod(xd, xn, sgo + 0, sg_num_v);
+                read_pod(xd, xn, sgo + 4, sg_v_off);
+                read_pod(xd, xn, sgo + 8, sg_num_i);
+                read_pod(xd, xn, sgo + 12, sg_i_off);
+                read_pod(xd, xn, sgo + 16, sg_num_st);
+                read_pod(xd, xn, sgo + 20, sg_st_off);
+                size_t v_base = sgo + static_cast<size_t>(sg_v_off);
+                size_t i_base = sgo + static_cast<size_t>(sg_i_off);
+                if (sg_num_v <= 0) continue;
+                if (v_base + static_cast<size_t>(sg_num_v) * 9 > xn) continue;
 
-              auto resolve_vert = [&](uint16_t local_idx, uint32_t &out_v) -> bool {
-                if (local_idx >= static_cast<uint16_t>(sg_num_v)) return false;
-                uint16_t orig_id = 0;
-                // Vertex_t: 3 bytes boneWeightIndex, 1 byte numBones, 2 bytes origMeshVertID (+4)
-                read_pod(xd, xn, v_base + static_cast<size_t>(local_idx) * 9 + 4, orig_id);
-                uint32_t fv = static_cast<uint32_t>(minfo.base_voff + orig_id);
-                if (fv >= out.vertices.size()) return false;
-                out_v = fv;
-                return true;
-              };
+                // Record every strip-group vertex for .vhv color mesh generation
+                for (int32_t sv = 0; sv < sg_num_v; ++sv) {
+                  uint16_t orig_id = 0;
+                  read_pod(xd, xn, v_base + static_cast<size_t>(sv) * 9 + 4, orig_id);
+                  uint32_t raw_v = static_cast<uint32_t>(minfo.base_voff + orig_id);
+                  uint32_t final_v = 0;
+                  if (lod > 0 && !lod_vmap.empty()) {
+                    final_v = (raw_v < lod_vmap.size()) ? lod_vmap[raw_v] : 0;
+                  } else {
+                    final_v = (raw_v < out.vertices.size()) ? raw_v : 0;
+                  }
+                  vhv_m.vert_indices.push_back(final_v);
+                }
 
-              auto emit_tri = [&](uint16_t a, uint16_t b, uint16_t c) {
-                uint32_t va = 0, vb = 0, vc = 0;
-                if (!resolve_vert(a, va) || !resolve_vert(b, vb) || !resolve_vert(c, vc)) return;
-                if (va == vb || vb == vc || va == vc) return;
-                // Reverse winding CW -> CCW for OpenGL/Blender
-                out.indices.push_back(va);
-                out.indices.push_back(vc);
-                out.indices.push_back(vb);
-                out.face_materials.push_back(minfo.material_idx);
-              };
+                // Emit triangle indices ONLY for LOD 0
+                if (lod != 0 || sg_num_i < 3 || i_base + static_cast<size_t>(sg_num_i) * 2 > xn) {
+                  continue;
+                }
 
-              bool parsed_strips = false;
-              if (sg_num_st > 0 && sg_st_off > 0) {
-                size_t st_base = sgo + static_cast<size_t>(sg_st_off);
-                if (st_base + static_cast<size_t>(sg_num_st) * st_stride <= xn) {
-                  parsed_strips = true;
-                  for (int32_t st = 0; st < sg_num_st; ++st) {
-                    size_t sto = st_base + static_cast<size_t>(st) * st_stride;
-                    int32_t st_num_i = 0, st_i_off = 0;
-                    uint8_t st_flags = 0;
-                    read_pod(xd, xn, sto + 0, st_num_i);
-                    read_pod(xd, xn, sto + 4, st_i_off);
-                    read_pod(xd, xn, sto + 18, st_flags);
-                    if (st_num_i < 3 || st_i_off < 0 || st_i_off + st_num_i > sg_num_i) continue;
-                    if (st_flags & 0x02) {
-                      // STRIP_IS_TRISTRIP
-                      for (int32_t k = 0; k + 2 < st_num_i; ++k) {
-                        uint16_t t0 = 0, t1 = 0, t2 = 0;
-                        read_pod(xd, xn, i_base + static_cast<size_t>(st_i_off + k) * 2, t0);
-                        read_pod(xd, xn, i_base + static_cast<size_t>(st_i_off + k + 1) * 2, t1);
-                        read_pod(xd, xn, i_base + static_cast<size_t>(st_i_off + k + 2) * 2, t2);
-                        if ((k & 1) == 0) {
-                          emit_tri(t0, t1, t2);
-                        } else {
-                          emit_tri(t1, t0, t2);
+                auto resolve_vert = [&](uint16_t local_idx, uint32_t &out_v) -> bool {
+                  if (local_idx >= static_cast<uint16_t>(sg_num_v)) return false;
+                  uint16_t orig_id = 0;
+                  read_pod(xd, xn, v_base + static_cast<size_t>(local_idx) * 9 + 4, orig_id);
+                  uint32_t fv = static_cast<uint32_t>(minfo.base_voff + orig_id);
+                  if (fv >= out.vertices.size()) return false;
+                  out_v = fv;
+                  return true;
+                };
+
+                auto emit_tri = [&](uint16_t a, uint16_t b, uint16_t c) {
+                  uint32_t va = 0, vb = 0, vc = 0;
+                  if (!resolve_vert(a, va) || !resolve_vert(b, vb) || !resolve_vert(c, vc)) return;
+                  if (va == vb || vb == vc || va == vc) return;
+                  out.indices.push_back(va);
+                  out.indices.push_back(vc);
+                  out.indices.push_back(vb);
+                  out.face_materials.push_back(minfo.material_idx);
+                };
+
+                bool parsed_strips = false;
+                if (sg_num_st > 0 && sg_st_off > 0) {
+                  size_t st_base = sgo + static_cast<size_t>(sg_st_off);
+                  if (st_base + static_cast<size_t>(sg_num_st) * st_stride <= xn) {
+                    parsed_strips = true;
+                    for (int32_t st = 0; st < sg_num_st; ++st) {
+                      size_t sto = st_base + static_cast<size_t>(st) * st_stride;
+                      int32_t st_num_i = 0, st_i_off = 0;
+                      uint8_t st_flags = 0;
+                      read_pod(xd, xn, sto + 0, st_num_i);
+                      read_pod(xd, xn, sto + 4, st_i_off);
+                      read_pod(xd, xn, sto + 18, st_flags);
+                      if (st_num_i < 3 || st_i_off < 0 || st_i_off + st_num_i > sg_num_i) continue;
+                      if (st_flags & 0x02) {
+                        for (int32_t k = 0; k + 2 < st_num_i; ++k) {
+                          uint16_t t0 = 0, t1 = 0, t2 = 0;
+                          read_pod(xd, xn, i_base + static_cast<size_t>(st_i_off + k) * 2, t0);
+                          read_pod(xd, xn, i_base + static_cast<size_t>(st_i_off + k + 1) * 2, t1);
+                          read_pod(xd, xn, i_base + static_cast<size_t>(st_i_off + k + 2) * 2, t2);
+                          if ((k & 1) == 0) emit_tri(t0, t1, t2);
+                          else emit_tri(t1, t0, t2);
                         }
-                      }
-                    } else {
-                      // STRIP_IS_TRILIST (0x01)
-                      for (int32_t k = 0; k + 2 < st_num_i; k += 3) {
-                        uint16_t t0 = 0, t1 = 0, t2 = 0;
-                        read_pod(xd, xn, i_base + static_cast<size_t>(st_i_off + k) * 2, t0);
-                        read_pod(xd, xn, i_base + static_cast<size_t>(st_i_off + k + 1) * 2, t1);
-                        read_pod(xd, xn, i_base + static_cast<size_t>(st_i_off + k + 2) * 2, t2);
-                        emit_tri(t0, t1, t2);
+                      } else {
+                        for (int32_t k = 0; k + 2 < st_num_i; k += 3) {
+                          uint16_t t0 = 0, t1 = 0, t2 = 0;
+                          read_pod(xd, xn, i_base + static_cast<size_t>(st_i_off + k) * 2, t0);
+                          read_pod(xd, xn, i_base + static_cast<size_t>(st_i_off + k + 1) * 2, t1);
+                          read_pod(xd, xn, i_base + static_cast<size_t>(st_i_off + k + 2) * 2, t2);
+                          emit_tri(t0, t1, t2);
+                        }
                       }
                     }
                   }
                 }
-              }
-              if (!parsed_strips) {
-                for (int32_t k = 0; k + 2 < sg_num_i; k += 3) {
-                  uint16_t t0 = 0, t1 = 0, t2 = 0;
-                  read_pod(xd, xn, i_base + static_cast<size_t>(k) * 2, t0);
-                  read_pod(xd, xn, i_base + static_cast<size_t>(k + 1) * 2, t1);
-                  read_pod(xd, xn, i_base + static_cast<size_t>(k + 2) * 2, t2);
-                  emit_tri(t0, t1, t2);
+                if (!parsed_strips) {
+                  for (int32_t k = 0; k + 2 < sg_num_i; k += 3) {
+                    uint16_t t0 = 0, t1 = 0, t2 = 0;
+                    read_pod(xd, xn, i_base + static_cast<size_t>(k) * 2, t0);
+                    read_pod(xd, xn, i_base + static_cast<size_t>(k + 1) * 2, t1);
+                    read_pod(xd, xn, i_base + static_cast<size_t>(k + 2) * 2, t2);
+                    emit_tri(t0, t1, t2);
+                  }
                 }
+              }
+              if (!vhv_m.vert_indices.empty()) {
+                out.vhv_meshes.push_back(std::move(vhv_m));
               }
             }
           }
@@ -1029,8 +1062,62 @@ bool AssetManager::add_gma(const std::string &gma_path, std::string *err) {
   return true;
 }
 
+bool AssetManager::add_pak_buffer(const std::vector<uint8_t> &zip_bytes) {
+  if (zip_bytes.empty()) return false;
+  PakZipArchive pak;
+  if (!pak.load_from_memory(zip_bytes)) return false;
+  paks_.push_back(std::move(pak));
+  return true;
+}
+
+void AssetManager::mount_default_source_games(const std::string &game_dir) {
+  namespace fs = std::filesystem;
+  auto mount_dir_and_vpks = [&](const fs::path &dir) {
+    std::error_code ec;
+    if (!fs::is_directory(dir, ec)) return;
+    add_search_dir(dir.string());
+    for (const auto &entry : fs::directory_iterator(dir, ec)) {
+      if (!entry.is_regular_file(ec)) continue;
+      std::string fn = entry.path().filename().string();
+      if (fn.size() > 8 && fn.compare(fn.size() - 8, 8, "_dir.vpk") == 0) {
+        add_vpk(entry.path().string());
+      }
+    }
+  };
+
+  if (!game_dir.empty()) {
+    fs::path gd(game_dir);
+    mount_dir_and_vpks(gd);
+    mount_dir_and_vpks(gd.parent_path() / "sourceengine");
+    mount_dir_and_vpks(gd.parent_path() / "hl2");
+  }
+
+  const char *home = std::getenv("HOME");
+  std::vector<fs::path> roots;
+  if (home) {
+    fs::path h(home);
+    roots.push_back(h / ".local/share/Steam/steamapps/common/GarrysMod");
+    roots.push_back(h / ".steam/steam/steamapps/common/GarrysMod");
+    roots.push_back(h / ".local/share/Steam/steamapps/common/Counter-Strike Source");
+    roots.push_back(h / ".local/share/Steam/steamapps/common/Half-Life 2");
+  }
+  for (const auto &r : roots) {
+    std::error_code ec;
+    if (!fs::is_directory(r, ec)) continue;
+    mount_dir_and_vpks(r / "garrysmod");
+    mount_dir_and_vpks(r / "sourceengine");
+    mount_dir_and_vpks(r / "cstrike");
+    mount_dir_and_vpks(r / "hl2");
+    mount_dir_and_vpks(r / "episodic");
+    mount_dir_and_vpks(r / "ep2");
+  }
+}
+
 bool AssetManager::read_bytes(const std::string &rel_path, std::vector<uint8_t> &out) const {
   std::string norm = normalize_rel_path(rel_path);
+  for (const auto &pak : paks_) {
+    if (pak.read_file(norm, out)) return true;
+  }
   for (const auto &dir : search_dirs_) {
     std::filesystem::path full;
     if (resolve_case_insensitive(dir, norm, full)) {

@@ -3,12 +3,15 @@
 
 #include <algorithm>
 #include <atomic>
+#include <bit>
 #include <chrono>
 #include <cmath>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
+#include <numeric>
+#include <queue>
 #include <sstream>
 #include <thread>
 #include <vector>
@@ -29,6 +32,14 @@ struct DirPortal {
   PolyWinding winding;
   Vec3 normal{};  // points FROM from_cluster INTO to_cluster
   double dist = 0.0;
+  Vec3 origin{};
+  double radius = 0.0;
+
+  // Stage 1 (BasePortalVis) & Stage 2 (PortalFlow) word-packed bitsets
+  std::vector<uint64_t> mightsee;
+  std::vector<uint64_t> visbits;
+  int nummightsee = 0;
+  std::atomic<bool> done{false};
 };
 
 // Standard Valve Source Engine RLE visibility compression (0x00 <run_count> for zero runs)
@@ -58,22 +69,24 @@ PolyWinding clip_winding_front(const PolyWinding &in, const Vec3 &n, double d) {
   PolyWinding out;
   if (in.pts.size() < 3) return out;
   const size_t npts = in.pts.size();
-  std::vector<double> dists(npts);
+  double dists[64];
+  std::vector<double> dyn_dists;
+  double *dp = (npts <= 64) ? dists : (dyn_dists.resize(npts), dyn_dists.data());
   int front = 0, back = 0;
   for (size_t i = 0; i < npts; ++i) {
-    dists[i] = in.pts[i].dot(n) - d;
-    if (dists[i] > kOnEps) ++front;
-    else if (dists[i] < -kOnEps) ++back;
+    dp[i] = in.pts[i].dot(n) - d;
+    if (dp[i] > kOnEps) ++front;
+    else if (dp[i] < -kOnEps) ++back;
   }
-  if (front == 0) return out;  // entirely behind or coplanar
-  if (back == 0) return in;    // entirely in front
+  if (front == 0) return out;
+  if (back == 0) return in;
 
   out.pts.reserve(npts + 2);
   for (size_t i = 0; i < npts; ++i) {
     size_t j = (i + 1) % npts;
     const Vec3 &p1 = in.pts[i];
     const Vec3 &p2 = in.pts[j];
-    double d1 = dists[i], d2 = dists[j];
+    double d1 = dp[i], d2 = dp[j];
     if (d1 >= -kOnEps) out.pts.push_back(p1);
     if ((d1 > kOnEps && d2 < -kOnEps) || (d1 < -kOnEps && d2 > kOnEps)) {
       double t = d1 / (d1 - d2);
@@ -82,6 +95,20 @@ PolyWinding clip_winding_front(const PolyWinding &in, const Vec3 &n, double d) {
   }
   if (out.pts.size() < 3) out.pts.clear();
   return out;
+}
+
+bool winding_has_point_front(const PolyWinding &w, const Vec3 &n, double d) {
+  for (const auto &pt : w.pts) {
+    if (pt.dot(n) - d > kOnEps) return true;
+  }
+  return false;
+}
+
+bool winding_has_point_back(const PolyWinding &w, const Vec3 &n, double d) {
+  for (const auto &pt : w.pts) {
+    if (pt.dot(n) - d < -kOnEps) return true;
+  }
+  return false;
 }
 
 // Valve / Quake ClipToSeperator:
@@ -107,7 +134,6 @@ PolyWinding clip_to_seperator(const PolyWinding &source, const PolyWinding &pass
       n = n / nl;
       double d = pass.pts[j].dot(n);
 
-      // Verify all other vertices of `source` are on the same side of this plane
       bool fliptest = false;
       bool valid = true;
       for (size_t k = 0; k < ns; ++k) {
@@ -126,7 +152,6 @@ PolyWinding clip_to_seperator(const PolyWinding &source, const PolyWinding &pass
         d = -d;
       }
 
-      // Check that all vertices of `source` are <= d + eps and all vertices of `pass` are >= d - eps
       for (size_t k = 0; k < ns; ++k) {
         if (source.pts[k].dot(n) - d > kOnEps) {
           valid = false;
@@ -151,7 +176,7 @@ PolyWinding clip_to_seperator(const PolyWinding &source, const PolyWinding &pass
       }
       target = clip_winding_front(target, n, d);
       if (target.pts.size() < 3) return target;
-      break;  // found exact supporting plane for edge i
+      break;
     }
   }
   return target;
@@ -159,7 +184,7 @@ PolyWinding clip_to_seperator(const PolyWinding &source, const PolyWinding &pass
 
 bool parse_prt1(const std::filesystem::path &prt_p, int32_t &num_clusters,
                 const std::vector<Vec3> &cluster_centers,
-                std::vector<DirPortal> &dir_portals) {
+                std::vector<std::unique_ptr<DirPortal>> &dir_portals) {
   std::ifstream ifs(prt_p);
   if (!ifs) return false;
   std::string magic;
@@ -195,7 +220,6 @@ bool parse_prt1(const std::filesystem::path &prt_p, int32_t &num_clusters,
     n = n / nl;
     double d = w.pts[0].dot(n);
 
-    // Orient forward portal (c0 -> c1) so normal points toward c1's center
     if (static_cast<size_t>(c1) < cluster_centers.size() &&
         static_cast<size_t>(c0) < cluster_centers.size()) {
       Vec3 dir01 = cluster_centers[static_cast<size_t>(c1)] - cluster_centers[static_cast<size_t>(c0)];
@@ -206,14 +230,41 @@ bool parse_prt1(const std::filesystem::path &prt_p, int32_t &num_clusters,
       }
     }
 
-    // Forward directed portal: c0 -> c1
-    dir_portals.push_back({c0, c1, w, n, d});
-    // Reverse directed portal: c1 -> c0
-    PolyWinding rw = w;
-    std::reverse(rw.pts.begin(), rw.pts.end());
-    dir_portals.push_back({c1, c0, std::move(rw), n * -1.0, -d});
+    Vec3 org{};
+    for (const auto &pt : w.pts) org += pt;
+    org = org / static_cast<double>(w.pts.size());
+    double rad = 0.0;
+    for (const auto &pt : w.pts) rad = std::max(rad, (pt - org).length());
+
+    auto fwd = std::make_unique<DirPortal>();
+    fwd->from_cluster = c0;
+    fwd->to_cluster = c1;
+    fwd->winding = w;
+    fwd->normal = n;
+    fwd->dist = d;
+    fwd->origin = org;
+    fwd->radius = rad;
+    dir_portals.push_back(std::move(fwd));
+
+    auto rev = std::make_unique<DirPortal>();
+    rev->from_cluster = c1;
+    rev->to_cluster = c0;
+    rev->winding = std::move(w);
+    std::reverse(rev->winding.pts.begin(), rev->winding.pts.end());
+    rev->normal = n * -1.0;
+    rev->dist = -d;
+    rev->origin = org;
+    rev->radius = rad;
+    dir_portals.push_back(std::move(rev));
   }
   return true;
+}
+
+inline void bitset_set(std::vector<uint64_t> &bs, int bit) {
+  bs[static_cast<size_t>(bit >> 6)] |= (1ull << (bit & 63));
+}
+inline bool bitset_get(const std::vector<uint64_t> &bs, int bit) {
+  return (bs[static_cast<size_t>(bit >> 6)] & (1ull << (bit & 63))) != 0;
 }
 
 }  // namespace
@@ -222,14 +273,22 @@ int main(int argc, char **argv) {
   auto t0 = std::chrono::steady_clock::now();
   std::string bsp_path;
   bool fast_vis = false;
+  bool verbose = false;
+  double radius_override = 0.0;  // 0 = unlimited visibility distance
   int num_threads = std::max(1u, std::thread::hardware_concurrency());
 
   for (int i = 1; i < argc; ++i) {
     std::string arg = argv[i];
     if (arg == "-fast") {
       fast_vis = true;
+    } else if (arg == "-radius_override" && i + 1 < argc) {
+      radius_override = std::max(0.0, std::atof(argv[++i]));
     } else if (arg == "-threads" && i + 1 < argc) {
       num_threads = std::max(1, std::atoi(argv[++i]));
+    } else if (arg == "-v" || arg == "-verbose") {
+      verbose = true;
+    } else if (arg == "-low" || arg == "-nosort" || arg == "-tmpin" || arg == "-tmpout") {
+      // Standard Valve vvis flags
     } else if (arg == "-game" && i + 1 < argc) {
       ++i;
     } else if (!arg.empty() && arg[0] != '-') {
@@ -237,7 +296,7 @@ int main(int argc, char **argv) {
     }
   }
   if (bsp_path.empty()) {
-    std::cerr << "Usage: vvis [-fast] [-threads N] <map.bsp>\n";
+    std::cerr << "Usage: vvis [-fast] [-radius_override N] [-threads N] <map.bsp>\n";
     return 1;
   }
 
@@ -246,8 +305,10 @@ int main(int argc, char **argv) {
   std::filesystem::path prt_p = p;
   prt_p.replace_extension(".prt");
 
-  std::cout << "Valve Software - vvis (BlenderSmashing++ Native C++20 3D PortalFlow)\n";
-  std::cout << num_threads << " threads" << (fast_vis ? " (fastvis = true)" : "") << "\n";
+  std::cout << "Valve Software - vvis (Hammer++ Native C++20 BasePortalVis + PortalFlow)\n";
+  std::cout << num_threads << " threads" << (fast_vis ? " (fastvis = true)" : "")
+            << (radius_override > 0.0 ? (" radius_override=" + std::to_string(static_cast<int>(radius_override))) : "")
+            << "\n";
   std::cout << "reading " << p.string() << "\n";
 
   std::string err;
@@ -263,30 +324,174 @@ int main(int argc, char **argv) {
     if (lf.cluster > max_c) max_c = lf.cluster;
   }
   std::vector<Vec3> cluster_centers(static_cast<size_t>(max_c + 1));
+  std::vector<int> cluster_counts(static_cast<size_t>(max_c + 1), 0);
   for (const auto &lf : leafs) {
     if (lf.cluster >= 0 && lf.cluster <= max_c) {
-      cluster_centers[static_cast<size_t>(lf.cluster)] = {
+      cluster_centers[static_cast<size_t>(lf.cluster)] += Vec3{
           0.5 * (lf.mins[0] + lf.maxs[0]),
           0.5 * (lf.mins[1] + lf.maxs[1]),
           0.5 * (lf.mins[2] + lf.maxs[2]),
       };
+      cluster_counts[static_cast<size_t>(lf.cluster)]++;
+    }
+  }
+  for (int c = 0; c <= max_c; ++c) {
+    if (cluster_counts[static_cast<size_t>(c)] > 1) {
+      cluster_centers[static_cast<size_t>(c)] =
+          cluster_centers[static_cast<size_t>(c)] / static_cast<double>(cluster_counts[static_cast<size_t>(c)]);
     }
   }
 
   int32_t num_clusters = max_c + 1;
-  std::vector<DirPortal> dir_portals;
+  std::vector<std::unique_ptr<DirPortal>> dir_portals;
   if (!parse_prt1(prt_p, num_clusters, cluster_centers, dir_portals)) {
     num_clusters = max_c + 1;
   }
 
+  const size_t n_portals = dir_portals.size();
+  const size_t n_words = static_cast<size_t>((num_clusters + 63) / 64);
   std::cout << num_clusters << " portalclusters\n";
-  std::cout << (dir_portals.size() / 2) << " numportals\n";
+  std::cout << (n_portals / 2) << " numportals\n";
 
   std::vector<std::vector<size_t>> out_portals(static_cast<size_t>(num_clusters));
-  for (size_t pi = 0; pi < dir_portals.size(); ++pi) {
-    out_portals[static_cast<size_t>(dir_portals[pi].from_cluster)].push_back(pi);
+  for (size_t pi = 0; pi < n_portals; ++pi) {
+    out_portals[static_cast<size_t>(dir_portals[pi]->from_cluster)].push_back(pi);
+    dir_portals[pi]->mightsee.assign(n_words, 0ull);
+    dir_portals[pi]->visbits.assign(n_words, 0ull);
   }
 
+  // ==================== STAGE 1: Valve BasePortalVis ====================
+  // Exact half-space flood-fill per directed portal to compute tight `mightsee` bitsets.
+  {
+    std::atomic<size_t> next_p{0};
+    auto base_worker = [&]() {
+      std::vector<uint8_t> visited(static_cast<size_t>(num_clusters), 0);
+      std::vector<int> q;
+      q.reserve(static_cast<size_t>(num_clusters));
+      while (true) {
+        size_t pi = next_p.fetch_add(1);
+        if (pi >= n_portals) break;
+        DirPortal &src = *dir_portals[pi];
+        std::fill(visited.begin(), visited.end(), 0);
+        q.clear();
+        visited[static_cast<size_t>(src.from_cluster)] = 1;
+        visited[static_cast<size_t>(src.to_cluster)] = 1;
+        bitset_set(src.mightsee, src.to_cluster);
+        q.push_back(src.to_cluster);
+
+        for (size_t head = 0; head < q.size(); ++head) {
+          int cur = q[head];
+          for (size_t npi : out_portals[static_cast<size_t>(cur)]) {
+            const DirPortal &np = *dir_portals[npi];
+            if (visited[static_cast<size_t>(np.to_cluster)]) continue;
+            // Bounding sphere quick reject against radius_override
+            if (radius_override > 0.0) {
+              double dist = (np.origin - src.origin).length() - src.radius - np.radius;
+              if (dist > radius_override) continue;
+            }
+            // Target portal must lie (at least partially) in front of source portal plane
+            if (!winding_has_point_front(np.winding, src.normal, src.dist)) continue;
+            // Source portal must lie (at least partially) behind target portal plane
+            if (!winding_has_point_back(src.winding, np.normal, np.dist)) continue;
+
+            visited[static_cast<size_t>(np.to_cluster)] = 1;
+            bitset_set(src.mightsee, np.to_cluster);
+            q.push_back(np.to_cluster);
+          }
+        }
+        int cnt = 0;
+        for (uint64_t w : src.mightsee) cnt += std::popcount(w);
+        src.nummightsee = cnt;
+      }
+    };
+    int workers = std::min<int>(num_threads, std::max<int>(1, static_cast<int>(n_portals)));
+    std::vector<std::thread> threads;
+    for (int t = 0; t < workers; ++t) threads.emplace_back(base_worker);
+    for (auto &th : threads) th.join();
+    if (verbose) std::cout << "BasePortalVis complete\n";
+  }
+
+  // ==================== STAGE 2: Valve PortalSort + Exact Unlimited-Depth PortalFlow ====================
+  if (!fast_vis && n_portals > 0) {
+    // Sort portals by nummightsee ascending so simpler portals finish first and tighten downstream mightsee!
+    std::vector<size_t> sorted_portals(n_portals);
+    std::iota(sorted_portals.begin(), sorted_portals.end(), 0);
+    std::sort(sorted_portals.begin(), sorted_portals.end(), [&](size_t a, size_t b) {
+      return dir_portals[a]->nummightsee < dir_portals[b]->nummightsee;
+    });
+
+    std::atomic<size_t> next_sorted{0};
+    auto flow_worker = [&]() {
+      while (true) {
+        size_t si = next_sorted.fetch_add(1);
+        if (si >= n_portals) break;
+        size_t pi = sorted_portals[si];
+        DirPortal &src = *dir_portals[pi];
+        std::vector<uint64_t> pvis(n_words, 0ull);
+        bitset_set(pvis, src.to_cluster);
+
+        // Exact unlimited-depth RecursiveLeafFlow with mightsee bitset intersection pruning
+        auto recurse = [&](auto &&self, int leaf_num, const PolyWinding &source_w,
+                           const PolyWinding &pass_w, const std::vector<uint64_t> &cur_might,
+                           int depth) -> void {
+          for (size_t npi : out_portals[static_cast<size_t>(leaf_num)]) {
+            const DirPortal &np = *dir_portals[npi];
+            if (!bitset_get(cur_might, np.to_cluster)) continue;
+
+            // Intersect current `might` with either exact finished `visbits` or `mightsee` of target portal!
+            const auto &np_bits = np.done.load(std::memory_order_acquire) ? np.visbits : np.mightsee;
+            std::vector<uint64_t> next_might(n_words, 0ull);
+            bool has_new = false;
+            for (size_t w = 0; w < n_words; ++w) {
+              uint64_t m = cur_might[w] & np_bits[w];
+              next_might[w] = m;
+              if ((m & ~pvis[w]) != 0ull) has_new = true;
+            }
+            if (!has_new && bitset_get(pvis, np.to_cluster)) continue;
+
+            // Optional -radius_override cull
+            if (radius_override > 0.0) {
+              double dist = (np.origin - src.origin).length() - src.radius - np.radius;
+              if (dist > radius_override) continue;
+            }
+
+            // 1. Target portal must have geometry in front of source portal plane
+            PolyWinding target = clip_winding_front(np.winding, src.normal, src.dist);
+            if (target.pts.size() < 3) continue;
+
+            // 2. Source portal must have geometry behind target portal plane
+            PolyWinding back_src = clip_winding_front(source_w, np.normal * -1.0, -np.dist);
+            if (back_src.pts.size() < 3) continue;
+
+            // 3. Exact 3D separating-plane frustum clipping
+            if (depth >= 1) {
+              target = clip_to_seperator(back_src, pass_w, std::move(target), false);
+              if (target.pts.size() < 3) continue;
+              target = clip_to_seperator(pass_w, back_src, std::move(target), true);
+              if (target.pts.size() < 3) continue;
+            }
+
+            bitset_set(pvis, np.to_cluster);
+            if (has_new) {
+              self(self, np.to_cluster, back_src, target, next_might, depth + 1);
+            }
+          }
+        };
+
+        recurse(recurse, src.to_cluster, src.winding, src.winding, src.mightsee, 0);
+        src.visbits = std::move(pvis);
+        src.done.store(true, std::memory_order_release);
+      }
+    };
+
+    int workers = std::min<int>(num_threads, std::max<int>(1, static_cast<int>(n_portals)));
+    std::vector<std::thread> threads;
+    for (int t = 0; t < workers; ++t) threads.emplace_back(flow_worker);
+    for (auto &th : threads) th.join();
+    if (verbose) std::cout << "PortalFlow complete\n";
+  }
+
+  // Assemble per-cluster byte PVS from outgoing portals
   int32_t row_bytes = (num_clusters + 7) / 8;
   std::vector<std::vector<uint8_t>> pvs(static_cast<size_t>(num_clusters),
                                         std::vector<uint8_t>(static_cast<size_t>(row_bytes), 0));
@@ -297,73 +502,19 @@ int main(int argc, char **argv) {
     return (row[static_cast<size_t>(c >> 3)] & static_cast<uint8_t>(1u << (c & 7))) != 0;
   };
 
-  // Multi-threaded 3D Frustum-Clipped PortalFlow (Valve BasePortalVis + RecursiveLeafFlow)
-  std::atomic<int> next_cluster{0};
-  const int max_depth = fast_vis ? 2 : 7;
-  const int max_steps_per_portal = fast_vis ? 256 : 4096;
-
-  auto worker = [&]() {
-    std::vector<uint8_t> in_path(static_cast<size_t>(num_clusters), 0);
-    while (true) {
-      int src = next_cluster.fetch_add(1);
-      if (src >= num_clusters) break;
-      auto &row = pvs[static_cast<size_t>(src)];
-      set_bit(row, src);
-      if (dir_portals.empty()) {
-        std::fill(row.begin(), row.end(), 0xFF);
-        continue;
-      }
-
-      for (size_t p_idx : out_portals[static_cast<size_t>(src)]) {
-        const auto &src_portal = dir_portals[p_idx];
-        set_bit(row, src_portal.to_cluster);
-        int steps = 0;
-
-        std::fill(in_path.begin(), in_path.end(), 0);
-        in_path[static_cast<size_t>(src)] = 1;
-        in_path[static_cast<size_t>(src_portal.to_cluster)] = 1;
-
-        auto flow = [&](auto &&self, int cur_leaf, const PolyWinding &source_w,
-                        const PolyWinding &pass_w, int depth) -> void {
-          if (depth >= max_depth || steps >= max_steps_per_portal) return;
-          for (size_t np_idx : out_portals[static_cast<size_t>(cur_leaf)]) {
-            const auto &np = dir_portals[np_idx];
-            if (in_path[static_cast<size_t>(np.to_cluster)]) continue;
-            if (++steps > max_steps_per_portal) return;
-
-            // 1. Target portal must have geometry in front of the source portal's plane
-            PolyWinding target = clip_winding_front(np.winding, src_portal.normal, src_portal.dist);
-            if (target.pts.size() < 3) continue;
-
-            // 2. Source portal must have geometry behind the target portal's plane (facing into it)
-            PolyWinding back_src = clip_winding_front(source_w, np.normal * -1.0, -np.dist);
-            if (back_src.pts.size() < 3) continue;
-
-            // 3. Exact 3D separating-plane frustum clipping (source -> pass -> target)
-            if (!fast_vis && depth >= 1) {
-              target = clip_to_seperator(back_src, pass_w, std::move(target), false);
-              if (target.pts.size() < 3) continue;
-              target = clip_to_seperator(pass_w, back_src, std::move(target), true);
-              if (target.pts.size() < 3) continue;
-            }
-
-            set_bit(row, np.to_cluster);
-            in_path[static_cast<size_t>(np.to_cluster)] = 1;
-            self(self, np.to_cluster, back_src, target, depth + 1);
-            in_path[static_cast<size_t>(np.to_cluster)] = 0;
-          }
-        };
-
-        flow(flow, src_portal.to_cluster, src_portal.winding, src_portal.winding, 1);
+  for (int c = 0; c < num_clusters; ++c) {
+    auto &row = pvs[static_cast<size_t>(c)];
+    set_bit(row, c);
+    if (n_portals == 0) {
+      std::fill(row.begin(), row.end(), 0xFF);
+      continue;
+    }
+    for (size_t pi : out_portals[static_cast<size_t>(c)]) {
+      const auto &bits = fast_vis ? dir_portals[pi]->mightsee : dir_portals[pi]->visbits;
+      for (int t = 0; t < num_clusters; ++t) {
+        if (bitset_get(bits, t)) set_bit(row, t);
       }
     }
-  };
-
-  {
-    int workers = std::min(num_threads, std::max(1, num_clusters));
-    std::vector<std::thread> threads;
-    for (int t = 0; t < workers; ++t) threads.emplace_back(worker);
-    for (auto &th : threads) th.join();
   }
 
   // Symmetrize PVS (required by Source Engine: if A sees B, B sees A)

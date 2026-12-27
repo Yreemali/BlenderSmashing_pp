@@ -28,6 +28,7 @@ enum BspLumpId : size_t {
   LUMP_EDGES = 12,
   LUMP_SURFEDGES = 13,
   LUMP_MODELS = 14,
+  LUMP_WORLDLIGHTS = 15,
   LUMP_LEAFFACES = 16,
   LUMP_LEAFBRUSHES = 17,
   LUMP_BRUSHES = 18,
@@ -42,7 +43,9 @@ enum BspLumpId : size_t {
   LUMP_VERTNORMALINDICES = 31,
   LUMP_DISP_VERTS = 33,
   LUMP_GAME_LUMP = 35,
+  LUMP_LEAFWATERDATA = 36,
   LUMP_PAKFILE = 40,
+  LUMP_CLIPPORTALVERTS = 41,
   LUMP_CUBEMAPS = 42,
   LUMP_TEXDATA_STRING_DATA = 43,
   LUMP_TEXDATA_STRING_TABLE = 44,
@@ -52,10 +55,25 @@ enum BspLumpId : size_t {
   LUMP_LEAF_AMBIENT_INDEX_HDR = 51,
   LUMP_LEAF_AMBIENT_INDEX = 52,
   LUMP_LIGHTING_HDR = 53,
+  LUMP_WORLDLIGHTS_HDR = 54,
   LUMP_LEAF_AMBIENT_LIGHTING_HDR = 55,
   LUMP_LEAF_AMBIENT_LIGHTING = 56,
   LUMP_FACES_HDR = 58,
   LUMP_MAP_FLAGS = 59
+};
+
+enum BspEmitType : int32_t {
+  EMIT_SURFACE = 0,
+  EMIT_POINT = 1,
+  EMIT_SPOTLIGHT = 2,
+  EMIT_SKYLIGHT = 3,
+  EMIT_QUAKELIGHT = 4,
+  EMIT_SKYAMBIENT = 5
+};
+
+enum BspMapFlags : uint32_t {
+  LVLFLAGS_BAKED_STATIC_PROP_LIGHTING_NONHDR = 0x00000001u,
+  LVLFLAGS_BAKED_STATIC_PROP_LIGHTING_HDR = 0x00000002u
 };
 
 #pragma pack(push, 1)
@@ -275,6 +293,47 @@ struct BspOverlay {
   float Origin[3] = {0, 0, 0};
   float BasisNormal[3] = {0, 0, 1};
 };
+
+struct BspWorldLight {
+  float origin[3] = {0, 0, 0};
+  float intensity[3] = {0, 0, 0};
+  float normal[3] = {0, 0, 1};
+  int32_t cluster = 0;
+  int32_t type = EMIT_POINT;
+  int32_t style = 0;
+  float stopdot = 0.0f;
+  float stopdot2 = 0.0f;
+  float exponent = 0.0f;
+  float radius = 0.0f;
+  float constant_attn = 0.0f;
+  float linear_attn = 0.0f;
+  float quadratic_attn = 1.0f;
+  int32_t flags = 0;
+  int32_t texinfo = 0;
+  int32_t owner = 0;
+};
+
+struct BspLeafWaterData {
+  float surfaceZ = 0.0f;
+  float minZ = 0.0f;
+  int16_t surfaceTexInfoID = 0;
+  int16_t pad = 0;
+};
+
+struct BspOccluderData {
+  int32_t flags = 0;
+  int32_t firstpoly = 0;
+  int32_t polycount = 0;
+  float mins[3] = {0, 0, 0};
+  float maxs[3] = {0, 0, 0};
+  int32_t area = 1;
+};
+
+struct BspOccluderPolyData {
+  int32_t firstvertexindex = 0;
+  int32_t vertexcount = 0;
+  int32_t planenum = 0;
+};
 #pragma pack(pop)
 static_assert(sizeof(BspGameLumpEntry) == 16, "BspGameLumpEntry must be 16 bytes");
 static_assert(sizeof(BspStaticPropV10) == 72, "BspStaticPropV10 must be 72 bytes");
@@ -283,6 +342,10 @@ static_assert(sizeof(BspDispVert) == 20, "BspDispVert must be 20 bytes");
 static_assert(sizeof(BspDispTri) == 2, "BspDispTri must be 2 bytes");
 static_assert(sizeof(BspCubemapSample) == 16, "BspCubemapSample must be 16 bytes");
 static_assert(sizeof(BspOverlay) == 352, "BspOverlay must be 352 bytes");
+static_assert(sizeof(BspWorldLight) == 88, "BspWorldLight must be 88 bytes");
+static_assert(sizeof(BspLeafWaterData) == 12, "BspLeafWaterData must be 12 bytes");
+static_assert(sizeof(BspOccluderData) == 40, "BspOccluderData must be 40 bytes");
+static_assert(sizeof(BspOccluderPolyData) == 12, "BspOccluderPolyData must be 12 bytes");
 
 struct BspFile {
   int32_t version = kBspVersion;

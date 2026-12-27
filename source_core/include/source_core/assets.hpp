@@ -1,6 +1,7 @@
 #pragma once
 
 #include "source_core/math.hpp"
+#include "source_core/pakzip.hpp"
 
 #include <cstdint>
 #include <string>
@@ -87,9 +88,15 @@ struct MdlVertex {
   Vec2 uv;
 };
 
+struct MdlVhvMesh {
+  int32_t lod = 0;
+  std::vector<uint32_t> vert_indices;  // indexes into MdlModel::vertices for .vhv generation
+};
+
 struct MdlModel {
   std::string name;
   int version = 0;
+  int32_t checksum = 0;
   Vec3 hull_min{};
   Vec3 hull_max{};
   std::vector<std::string> cd_dirs;
@@ -97,6 +104,7 @@ struct MdlModel {
   std::vector<MdlVertex> vertices;
   std::vector<uint32_t> indices;
   std::vector<int32_t> face_materials;
+  std::vector<MdlVhvMesh> vhv_meshes;
 
   static bool load_from_memory(const std::vector<uint8_t> &mdl_bytes,
                                const std::vector<uint8_t> &vvd_bytes,
@@ -118,6 +126,8 @@ class AssetManager {
   void add_search_dir(const std::string &dir_path);
   bool add_vpk(const std::string &dir_vpk_path, std::string *err = nullptr);
   bool add_gma(const std::string &gma_path, std::string *err = nullptr);
+  bool add_pak_buffer(const std::vector<uint8_t> &zip_bytes);
+  void mount_default_source_games(const std::string &game_dir = "");
 
   bool read_bytes(const std::string &rel_path, std::vector<uint8_t> &out) const;
   std::vector<std::string> list_files(const std::string &prefix, const std::string &ext = "") const;
@@ -130,6 +140,7 @@ class AssetManager {
   std::vector<std::string> search_dirs_;
   std::vector<VpkArchive> vpks_;
   std::vector<GmaArchive> gmas_;
+  std::vector<PakZipArchive> paks_;
 };
 
 }  // namespace source_core

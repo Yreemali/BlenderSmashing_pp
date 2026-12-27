@@ -1,3 +1,4 @@
+#include "source_core/assets.hpp"
 #include "source_core/brush.hpp"
 #include "source_core/bsp.hpp"
 #include "source_core/disp.hpp"
@@ -167,29 +168,48 @@ bool detect_leak_and_write_pointfile(const std::vector<BrushSolid> &world_brushe
 int main(int argc, char **argv) {
   std::string vmf_path;
   std::string pak_donor_bsp;
+  std::string game_dir;
   bool only_ents = false;
+  bool only_props = false;
+  bool no_tjunc = false;
+  bool no_water = false;
+  bool no_detail = false;
   bool no_cull_hidden = false;
+  bool verbose = false;
   for (int i = 1; i < argc; ++i) {
     std::string arg = argv[i];
     if (arg == "-pakbsp" && i + 1 < argc) {
       pak_donor_bsp = argv[++i];
     } else if (arg == "-onlyents") {
       only_ents = true;
+    } else if (arg == "-onlyprops") {
+      only_props = true;
+    } else if (arg == "-notjunc") {
+      no_tjunc = true;
+    } else if (arg == "-nowater") {
+      no_water = true;
+    } else if (arg == "-nodetail") {
+      no_detail = true;
+    } else if (arg == "-noprune" || arg == "-low" || arg == "-glview" || arg == "-keepstalezip") {
+      // Standard Valve vbsp compatibility flags
+    } else if (arg == "-v" || arg == "-verbose") {
+      verbose = true;
     } else if (arg == "-nocullhidden") {
       no_cull_hidden = true;
     } else if (arg == "-game" && i + 1 < argc) {
-      ++i;
+      game_dir = argv[++i];
     } else if (!arg.empty() && arg[0] != '-') {
       vmf_path = arg;
     }
   }
   if (vmf_path.empty()) {
-    std::cerr << "Usage: vbsp [-onlyents] [-game <dir>] [-pakbsp <donor.bsp>] <map.vmf>\n";
+    std::cerr << "Usage: vbsp [-onlyents] [-onlyprops] [-notjunc] [-nowater] [-nodetail] "
+                 "[-game <dir>] [-pakbsp <donor.bsp>] <map.vmf>\n";
     return 1;
   }
 
   std::cout << "Valve Software - vbsp (Hammer++ Linux Native)"
-            << (only_ents ? " [-onlyents]" : "") << "\n";
+            << (only_ents ? " [-onlyents]" : (only_props ? " [-onlyprops]" : "")) << "\n";
   std::cout << "Loading " << vmf_path << "...\n";
 
   std::string err;
@@ -197,6 +217,100 @@ int main(int argc, char **argv) {
   if (!err.empty() || doc.blocks.empty()) {
     std::cerr << "Error loading VMF: " << err << "\n";
     return 1;
+  }
+
+  // Fast -onlyprops mode: rebuild LUMP_GAME_LUMP ('sprp' v10) in existing BSP without recompiling geometry
+  if (only_props) {
+    std::filesystem::path bsp_p(vmf_path);
+    bsp_p.replace_extension(".bsp");
+    BspFile bsp;
+    if (!bsp.load(bsp_p.string(), &err)) {
+      std::cerr << "Error loading existing BSP for -onlyprops: " << err << "\n";
+      return 1;
+    }
+    auto nodes_ex = bsp.get_lump_vec<BspNode>(LUMP_NODES);
+    auto planes_ex = bsp.get_lump_vec<BspPlane>(LUMP_PLANES);
+    auto leafs_ex = bsp.get_lump_vec<BspLeaf>(LUMP_LEAFS);
+    auto find_leaf = [&](float px, float py, float pz) -> uint16_t {
+      int32_t cur = 0;
+      while (cur >= 0 && static_cast<size_t>(cur) < nodes_ex.size()) {
+        const auto &nd = nodes_ex[static_cast<size_t>(cur)];
+        const auto &pl = planes_ex[static_cast<size_t>(nd.planenum)];
+        float d = px * pl.normal[0] + py * pl.normal[1] + pz * pl.normal[2] - pl.dist;
+        cur = (d >= 0.0f) ? nd.children[0] : nd.children[1];
+      }
+      int32_t lf = -(cur + 1);
+      if (lf <= 0 || static_cast<size_t>(lf) >= leafs_ex.size()) lf = 1;
+      return static_cast<uint16_t>(lf);
+    };
+    std::vector<std::string> dict;
+    std::unordered_map<std::string, uint16_t> dict_map;
+    std::vector<uint16_t> prop_leaves;
+    std::vector<BspStaticPropV10> sp_lumps;
+    for (const auto *ent : doc.find_blocks("entity")) {
+      auto cls_p = ent->get_property("classname");
+      if (!cls_p) continue;
+      std::string ecls = *cls_p;
+      std::transform(ecls.begin(), ecls.end(), ecls.begin(), ::tolower);
+      if (ecls != "prop_static") continue;
+      auto mp = ent->get_property("model");
+      if (!mp || mp->empty()) continue;
+      uint16_t midx = 0;
+      auto it = dict_map.find(*mp);
+      if (it != dict_map.end()) midx = it->second;
+      else { midx = static_cast<uint16_t>(dict.size()); dict.push_back(*mp); dict_map[*mp] = midx; }
+      BspStaticPropV10 sp{};
+      if (auto op = ent->get_property("origin")) {
+        std::istringstream os(*op); os >> sp.origin[0] >> sp.origin[1] >> sp.origin[2];
+      }
+      if (auto ap = ent->get_property("angles")) {
+        std::istringstream as(*ap); as >> sp.angles[0] >> sp.angles[1] >> sp.angles[2];
+      }
+      if (auto solp = ent->get_property("solid")) sp.solid = static_cast<uint8_t>(std::atoi(solp->c_str()));
+      if (auto skp = ent->get_property("skin")) sp.skin = std::atoi(skp->c_str());
+      if (auto fmn = ent->get_property("fademindist")) sp.fadeMinDist = std::strtof(fmn->c_str(), nullptr);
+      if (auto fmx = ent->get_property("fademaxdist")) sp.fadeMaxDist = std::strtof(fmx->c_str(), nullptr);
+      sp.propType = midx;
+      sp.firstLeaf = static_cast<uint16_t>(prop_leaves.size());
+      sp.leafCount = 1;
+      prop_leaves.push_back(find_leaf(sp.origin[0], sp.origin[1], sp.origin[2] + 16.0f));
+      sp.lightingOrigin[0] = sp.origin[0];
+      sp.lightingOrigin[1] = sp.origin[1];
+      sp.lightingOrigin[2] = sp.origin[2] + 16.0f;
+      sp.forcedFadeScale = 1.0f;
+      sp.diffuseModulation = 0xFFFFFFFFu;
+      sp_lumps.push_back(sp);
+    }
+    std::vector<uint8_t> sprp;
+    auto push_r = [&](const void *ptr, size_t sz) {
+      const auto *p = reinterpret_cast<const uint8_t *>(ptr);
+      sprp.insert(sprp.end(), p, p + sz);
+    };
+    int32_t ndict = static_cast<int32_t>(dict.size());
+    push_r(&ndict, 4);
+    for (const auto &m : dict) { char buf[128] = {}; std::strncpy(buf, m.c_str(), 127); push_r(buf, 128); }
+    int32_t nleaves = static_cast<int32_t>(prop_leaves.size());
+    push_r(&nleaves, 4);
+    if (!prop_leaves.empty()) push_r(prop_leaves.data(), prop_leaves.size() * 2);
+    int32_t nprops = static_cast<int32_t>(sp_lumps.size());
+    push_r(&nprops, 4);
+    if (!sp_lumps.empty()) push_r(sp_lumps.data(), sp_lumps.size() * sizeof(BspStaticPropV10));
+    std::vector<uint8_t> gl;
+    int32_t gl_cnt = 1;
+    BspGameLumpEntry ge{};
+    ge.id = 0x73707270; ge.version = 10;
+    ge.fileofs = static_cast<int32_t>(4 + sizeof(BspGameLumpEntry));
+    ge.filelen = static_cast<int32_t>(sprp.size());
+    gl.insert(gl.end(), reinterpret_cast<uint8_t *>(&gl_cnt), reinterpret_cast<uint8_t *>(&gl_cnt) + 4);
+    gl.insert(gl.end(), reinterpret_cast<uint8_t *>(&ge), reinterpret_cast<uint8_t *>(&ge) + sizeof(ge));
+    gl.insert(gl.end(), sprp.begin(), sprp.end());
+    bsp.lumps[LUMP_GAME_LUMP] = std::move(gl);
+    if (!bsp.save(bsp_p.string(), &err)) {
+      std::cerr << "Error saving BSP (-onlyprops): " << err << "\n";
+      return 1;
+    }
+    std::cout << "Updated " << sp_lumps.size() << " static prop(s) in " << bsp_p.string() << "\n";
+    return 0;
   }
 
   // Fast -onlyents mode: update LUMP_ENTITIES in an existing BSP without recompiling geometry/VIS/RAD
@@ -407,6 +521,26 @@ int main(int argc, char **argv) {
     return idx;
   };
 
+  // Mount Source game VPKs + loose assets + optional donor BSP LUMP_PAKFILE for real VTF reflectivity & texture dimensions
+  AssetManager assets;
+  std::vector<uint8_t> donor_pak_bytes;
+  if (!pak_donor_bsp.empty() && std::filesystem::exists(pak_donor_bsp)) {
+    BspFile donor;
+    std::string derr;
+    if (donor.load(pak_donor_bsp, &derr) && !donor.lumps[LUMP_PAKFILE].empty()) {
+      donor_pak_bytes = std::move(donor.lumps[LUMP_PAKFILE]);
+      assets.add_pak_buffer(donor_pak_bytes);
+    }
+  }
+  assets.mount_default_source_games(game_dir);
+
+  struct MaterialMeta {
+    bool is_water = false;
+    bool is_trans = false;
+  };
+  std::unordered_map<std::string, MaterialMeta> mat_meta_cache;
+  size_t resolved_vtf_mats = 0;
+
   auto get_or_add_texdata = [&](const std::string &mat) -> int32_t {
     auto it = mat_to_texdata.find(mat);
     if (it != mat_to_texdata.end()) return it->second;
@@ -416,6 +550,44 @@ int main(int argc, char **argv) {
     texdata_string_data.push_back('\0');
     BspTexData td{};
     td.nameStringTableID = str_id;
+
+    // Resolve real VMT + VTF to compute true linear RGB reflectivity & exact width/height!
+    MaterialMeta meta{};
+    VmtMaterial vmt;
+    std::string tex_name = mat;
+    if (assets.load_vmt(mat, vmt)) {
+      std::string sh = vmt.shader;
+      std::transform(sh.begin(), sh.end(), sh.begin(), ::tolower);
+      if (sh.find("water") != std::string::npos) meta.is_water = true;
+      if (vmt.translucent || vmt.alphatest) meta.is_trans = true;
+      if (!vmt.basetexture.empty()) tex_name = vmt.basetexture;
+    }
+    VtfImage vtf;
+    if (assets.load_vtf(tex_name, vtf) && vtf.width > 0 && vtf.height > 0 && !vtf.rgba.empty()) {
+      td.width = td.view_width = static_cast<int32_t>(vtf.width);
+      td.height = td.view_height = static_cast<int32_t>(vtf.height);
+      size_t npix = static_cast<size_t>(vtf.width) * static_cast<size_t>(vtf.height);
+      size_t stride = std::max<size_t>(1, npix / 2048);
+      double sr = 0.0, sg = 0.0, sb = 0.0;
+      size_t cnt = 0;
+      for (size_t pi = 0; pi < npix && (pi * 4 + 3) < vtf.rgba.size(); pi += stride) {
+        double r = static_cast<double>(vtf.rgba[pi * 4 + 0]) / 255.0;
+        double g = static_cast<double>(vtf.rgba[pi * 4 + 1]) / 255.0;
+        double b = static_cast<double>(vtf.rgba[pi * 4 + 2]) / 255.0;
+        sr += std::pow(r, 2.2);
+        sg += std::pow(g, 2.2);
+        sb += std::pow(b, 2.2);
+        ++cnt;
+      }
+      if (cnt > 0) {
+        td.reflectivity[0] = static_cast<float>(std::clamp(sr / cnt, 0.02, 0.98));
+        td.reflectivity[1] = static_cast<float>(std::clamp(sg / cnt, 0.02, 0.98));
+        td.reflectivity[2] = static_cast<float>(std::clamp(sb / cnt, 0.02, 0.98));
+      }
+      ++resolved_vtf_mats;
+    }
+    mat_meta_cache[mat] = meta;
+
     int32_t td_idx = static_cast<int32_t>(texdatas.size());
     texdatas.push_back(td);
     mat_to_texdata[mat] = td_idx;
@@ -514,18 +686,19 @@ int main(int argc, char **argv) {
     ti.lightmapVecs[1][1] = static_cast<float>(s.uv.vaxis.axis.y / 32.0);
     ti.lightmapVecs[1][2] = static_cast<float>(s.uv.vaxis.axis.z / 32.0);
     ti.lightmapVecs[1][3] = 0.0f;
+    ti.texdata = get_or_add_texdata(s.material);
+    const MaterialMeta &mmeta = mat_meta_cache[s.material];
     std::string ml = s.material;
     std::transform(ml.begin(), ml.end(), ml.begin(), ::tolower);
     if (ml.find("toolsskybox2d") != std::string::npos) {
       ti.flags = 0x0002 | 0x0400;  // SURF_SKY2D | SURF_NOLIGHT
     } else if (ml.find("toolsskybox") != std::string::npos) {
       ti.flags = 0x0004 | 0x0400;  // SURF_SKY | SURF_NOLIGHT
-    } else if (ml.find("water") != std::string::npos) {
+    } else if (mmeta.is_water || ml.find("water") != std::string::npos) {
       ti.flags = 0x0008 | 0x0400;  // SURF_WARP | SURF_NOLIGHT
-    } else if (ml.find("glass") != std::string::npos || ml.find("window") != std::string::npos) {
+    } else if (mmeta.is_trans || ml.find("glass") != std::string::npos || ml.find("window") != std::string::npos) {
       ti.flags = 0x0010;  // SURF_TRANS
     }
-    ti.texdata = get_or_add_texdata(s.material);
 
     // Quantize key so identical materials & aligned UVs share the same texinfo (< 12288 limit!)
     std::ostringstream ks;
@@ -563,12 +736,37 @@ int main(int argc, char **argv) {
   size_t world_face_count = 0;
   size_t world_brush_count = 0;
 
+  struct WaterVolume {
+    BBox box;
+    float surfaceZ = 0.0f;
+    float minZ = 0.0f;
+    int16_t surfaceTexInfoID = 0;
+    int16_t waterDataID = 0;
+  };
+  std::vector<WaterVolume> water_volumes;
+
+  auto is_water_solid = [&](const BrushSolid &solid) -> bool {
+    for (const auto &s : solid.sides) {
+      std::string ml = s.material;
+      std::transform(ml.begin(), ml.end(), ml.begin(), ::tolower);
+      if (ml.find("water") != std::string::npos) return true;
+      auto mit = mat_meta_cache.find(s.material);
+      if (mit != mat_meta_cache.end() && mit->second.is_water) return true;
+    }
+    return false;
+  };
+
   size_t culled_tool_faces = 0;
   auto add_brush = [&](const BrushSolid &solid, bool emit_render_faces = true,
                        const VmfBlock *src_solid_blk = nullptr,
                        PendingSubmodel *sub_out = nullptr) {
     // HINT/SKIP brushes are non-solid vis-splitters: never emit collision brushes or render faces
     if (is_hint_or_skip_brush(solid)) {
+      culled_tool_faces += solid.sides.size();
+      return;
+    }
+    bool water_brush = is_water_solid(solid);
+    if (water_brush && no_water) {
       culled_tool_faces += solid.sides.size();
       return;
     }
@@ -586,11 +784,25 @@ int main(int argc, char **argv) {
       }
     }
 
+    if (water_brush && sub_out == nullptr) {
+      BBox wb = solid.bounds();
+      if (wb.valid()) {
+        int16_t top_ti = 0;
+        for (const auto &s : solid.sides) {
+          if (s.plane.normal.z > 0.5) {
+            top_ti = get_or_add_texinfo(s);
+            break;
+          }
+        }
+        water_volumes.push_back({wb, static_cast<float>(wb.maxs.z), static_cast<float>(wb.mins.z), top_ti, -1});
+      }
+    }
+
     if (!has_any_disp) {
       BspBrush bb{};
       bb.firstside = static_cast<int32_t>(bsp_brushsides.size());
       bb.numsides = static_cast<int32_t>(solid.sides.size());
-      bb.contents = 1;
+      bb.contents = water_brush ? 0x20 : 1;  // CONTENTS_WATER (0x20) vs CONTENTS_SOLID (0x01)
       uint16_t b_idx = static_cast<uint16_t>(bsp_brushes.size());
       if (bsp_brushes.size() < 65534) {
         if (sub_out) {
@@ -819,7 +1031,7 @@ int main(int argc, char **argv) {
       ecls = *cls_p;
       std::transform(ecls.begin(), ecls.end(), ecls.begin(), ::tolower);
     }
-    if (ecls == "func_detail") {
+    if (ecls == "func_detail" && !no_detail) {
       for (const auto *sblk : ent->find_children("solid")) {
         BrushSolid solid;
         if (BrushSolid::from_vmf(*sblk, solid)) {
@@ -926,8 +1138,133 @@ int main(int argc, char **argv) {
     std::cout << "FillOutside hidden-face culling removed " << culled_hidden_faces
               << " buried/void-facing surface(s)\n";
   }
+  if (resolved_vtf_mats > 0) {
+    std::cout << "Resolved VTF reflectivity & dimensions for " << resolved_vtf_mats << " material(s)\n";
+  }
   world_face_count = faces.size();
   world_brush_count = bsp_brushes.size();
+
+  // FixTjuncs: insert collinear T-junction vertices into world face edges to eliminate hairline cracks!
+  if (!no_tjunc && world_face_count > 0 && verts.size() > 3 && surfedges.size() < 400000) {
+    constexpr double kCellSz = 64.0;
+    auto vgrid_key = [](int gx, int gy, int gz) -> int64_t {
+      return (static_cast<int64_t>(gx & 0x1FFFFF) << 42) |
+             (static_cast<int64_t>(gy & 0x1FFFFF) << 21) |
+             static_cast<int64_t>(gz & 0x1FFFFF);
+    };
+    std::unordered_map<int64_t, std::vector<uint16_t>> vgrid;
+    vgrid.reserve(verts.size());
+    for (size_t vi = 0; vi < verts.size(); ++vi) {
+      int gx = static_cast<int>(std::floor(verts[vi].point[0] / kCellSz));
+      int gy = static_cast<int>(std::floor(verts[vi].point[1] / kCellSz));
+      int gz = static_cast<int>(std::floor(verts[vi].point[2] / kCellSz));
+      vgrid[vgrid_key(gx, gy, gz)].push_back(static_cast<uint16_t>(vi));
+    }
+
+    std::vector<BspEdge> new_edges;
+    new_edges.reserve(edges.size() + 1024);
+    new_edges.push_back({{0, 0}});
+    std::vector<int32_t> new_surfedges;
+    new_surfedges.reserve(surfedges.size() + 1024);
+    std::vector<uint16_t> new_vni;
+    new_vni.reserve(vertnormalindices.size() + 1024);
+    size_t tjuncs_fixed = 0;
+
+    for (size_t fi = 0; fi < world_face_count; ++fi) {
+      auto &f = faces[fi];
+      int orig_first = f.firstedge;
+      int orig_num = f.numedges;
+      uint16_t face_vni = (orig_first >= 0 && static_cast<size_t>(orig_first) < vertnormalindices.size())
+                              ? vertnormalindices[static_cast<size_t>(orig_first)]
+                              : 0;
+      std::vector<uint16_t> fverts;
+      fverts.reserve(static_cast<size_t>(orig_num));
+      for (int k = 0; k < orig_num; ++k) {
+        int32_t se = surfedges[static_cast<size_t>(orig_first + k)];
+        uint16_t v = (se >= 0) ? edges[static_cast<size_t>(se)].v[0] : edges[static_cast<size_t>(-se)].v[1];
+        fverts.push_back(v);
+      }
+
+      std::vector<uint16_t> fixed_verts;
+      if (f.dispinfo >= 0 || fverts.size() < 3) {
+        fixed_verts = std::move(fverts);
+      } else {
+        fixed_verts.reserve(fverts.size() + 4);
+        for (size_t k = 0; k < fverts.size(); ++k) {
+          uint16_t va = fverts[k];
+          uint16_t vb = fverts[(k + 1) % fverts.size()];
+          fixed_verts.push_back(va);
+          if (fixed_verts.size() >= 48) continue;
+
+          Vec3 pa{verts[va].point[0], verts[va].point[1], verts[va].point[2]};
+          Vec3 pb{verts[vb].point[0], verts[vb].point[1], verts[vb].point[2]};
+          Vec3 ab = pb - pa;
+          double len2 = ab.length_sq();
+          if (len2 < 4.0) continue;
+          double inv_len2 = 1.0 / len2;
+
+          int gx0 = static_cast<int>(std::floor((std::min(pa.x, pb.x) - 0.2) / kCellSz));
+          int gx1 = static_cast<int>(std::floor((std::max(pa.x, pb.x) + 0.2) / kCellSz));
+          int gy0 = static_cast<int>(std::floor((std::min(pa.y, pb.y) - 0.2) / kCellSz));
+          int gy1 = static_cast<int>(std::floor((std::max(pa.y, pb.y) + 0.2) / kCellSz));
+          int gz0 = static_cast<int>(std::floor((std::min(pa.z, pb.z) - 0.2) / kCellSz));
+          int gz1 = static_cast<int>(std::floor((std::max(pa.z, pb.z) + 0.2) / kCellSz));
+          if ((gx1 - gx0 + 1) * (gy1 - gy0 + 1) * (gz1 - gz0 + 1) > 64) continue;
+
+          std::vector<std::pair<double, uint16_t>> splits;
+          for (int gx = gx0; gx <= gx1; ++gx) {
+            for (int gy = gy0; gy <= gy1; ++gy) {
+              for (int gz = gz0; gz <= gz1; ++gz) {
+                auto git = vgrid.find(vgrid_key(gx, gy, gz));
+                if (git == vgrid.end()) continue;
+                for (uint16_t vc : git->second) {
+                  if (vc == va || vc == vb) continue;
+                  Vec3 pc{verts[vc].point[0], verts[vc].point[1], verts[vc].point[2]};
+                  Vec3 ac = pc - pa;
+                  double t = ac.dot(ab) * inv_len2;
+                  if (t <= 0.005 || t >= 0.995) continue;
+                  Vec3 proj = pa + ab * t;
+                  if ((pc - proj).length_sq() < 0.0064) {  // < 0.08 HU perpendicular error
+                    splits.emplace_back(t, vc);
+                  }
+                }
+              }
+            }
+          }
+          if (!splits.empty()) {
+            std::sort(splits.begin(), splits.end(),
+                      [](const auto &x, const auto &y) { return x.first < y.first; });
+            double prev_t = 0.0;
+            for (const auto &[t, vc] : splits) {
+              if (t - prev_t > 0.005 && fixed_verts.size() < 48) {
+                fixed_verts.push_back(vc);
+                prev_t = t;
+                ++tjuncs_fixed;
+              }
+            }
+          }
+        }
+      }
+
+      f.firstedge = static_cast<int32_t>(new_surfedges.size());
+      f.numedges = static_cast<int16_t>(fixed_verts.size());
+      for (size_t k = 0; k < fixed_verts.size(); ++k) {
+        BspEdge e{};
+        e.v[0] = fixed_verts[k];
+        e.v[1] = fixed_verts[(k + 1) % fixed_verts.size()];
+        int32_t e_idx = static_cast<int32_t>(new_edges.size());
+        new_edges.push_back(e);
+        new_surfedges.push_back(e_idx);
+        new_vni.push_back(face_vni);
+      }
+    }
+    edges = std::move(new_edges);
+    surfedges = std::move(new_surfedges);
+    vertnormalindices = std::move(new_vni);
+    if (tjuncs_fixed > 0) {
+      std::cout << "FixTjuncs inserted " << tjuncs_fixed << " collinear T-junction vertex/vertices\n";
+    }
+  }
 
   // Serialize entity lump text and collect point entities, submodels (*1..*N), cubemaps, overlays & static props
   std::ostringstream ent_lump;
@@ -972,6 +1309,43 @@ int main(int argc, char **argv) {
   };
   std::vector<RawStaticProp> static_props;
 
+  struct PendingAreaPortal {
+    int32_t portal_key = 1;
+    BBox box;
+    int32_t planenum = 0;
+    uint16_t first_vert = 0;
+    uint16_t num_verts = 0;
+  };
+  std::vector<PendingAreaPortal> pending_areaportals;
+  std::vector<BspVertex> clip_portal_verts;
+  std::vector<BBox> viscluster_boxes;
+  std::vector<BspOccluderData> occluder_datas;
+  std::vector<BspOccluderPolyData> occluder_polys;
+  std::vector<int32_t> occluder_vert_indices;
+
+  auto emit_entity_kv_extra = [&](const VmfBlock &blk, const std::string &extra_k, const std::string &extra_v) {
+    ent_lump << "{\n";
+    bool wrote_extra = false;
+    for (const auto &p : blk.properties) {
+      if (p.key == "id") continue;
+      if (p.key == extra_k) {
+        ent_lump << '"' << extra_k << "\" \"" << extra_v << "\"\n";
+        wrote_extra = true;
+      } else {
+        ent_lump << '"' << p.key << "\" \"" << p.value << "\"\n";
+      }
+    }
+    if (!wrote_extra) {
+      ent_lump << '"' << extra_k << "\" \"" << extra_v << "\"\n";
+    }
+    if (const auto *conns = blk.find_child("connections")) {
+      for (const auto &cp : conns->properties) {
+        ent_lump << '"' << cp.key << "\" \"" << cp.value << "\"\n";
+      }
+    }
+    ent_lump << "}\n";
+  };
+
   std::vector<Vec3> entity_origins;
   for (const auto *ent : doc.find_blocks("entity")) {
     Vec3 ent_orig{0, 0, 0};
@@ -989,9 +1363,111 @@ int main(int argc, char **argv) {
       std::transform(ecls.begin(), ecls.end(), ecls.begin(), ::tolower);
     }
 
+    // Collect func_viscluster AABBs for visleaf cluster merging
+    if (ecls == "func_viscluster") {
+      BBox vcb;
+      for (const auto *sblk : ent->find_children("solid")) {
+        BrushSolid solid;
+        if (BrushSolid::from_vmf(*sblk, solid)) {
+          BBox sb = solid.bounds();
+          if (sb.valid()) { vcb.expand(sb.mins); vcb.expand(sb.maxs); }
+        }
+      }
+      if (vcb.valid()) viscluster_boxes.push_back(vcb);
+      continue;
+    }
+
+    // Compile func_areaportal / func_areaportalwindow into LUMP_AREAPORTALS + LUMP_CLIPPORTALVERTS
+    if (ecls == "func_areaportal" || ecls == "func_areaportalwindow") {
+      BBox ap_box;
+      const BrushSide *best_side = nullptr;
+      double best_area = 0.0;
+      std::vector<BrushSolid> ap_solids;
+      for (const auto *sblk : ent->find_children("solid")) {
+        BrushSolid solid;
+        if (BrushSolid::from_vmf(*sblk, solid)) {
+          BBox sb = solid.bounds();
+          if (sb.valid()) { ap_box.expand(sb.mins); ap_box.expand(sb.maxs); }
+          ap_solids.push_back(std::move(solid));
+        }
+      }
+      for (const auto &sol : ap_solids) {
+        for (const auto &sd : sol.sides) {
+          double a = sd.winding.area();
+          if (sd.winding.size() >= 3 && a > best_area) {
+            best_area = a;
+            best_side = &sd;
+          }
+        }
+      }
+      if (best_side && ap_box.valid() && clip_portal_verts.size() + best_side->winding.size() < 65530) {
+        PendingAreaPortal pap{};
+        pap.portal_key = static_cast<int32_t>(pending_areaportals.size() + 1);
+        pap.box = ap_box;
+        pap.planenum = static_cast<int32_t>(get_or_add_plane(best_side->plane));
+        pap.first_vert = static_cast<uint16_t>(clip_portal_verts.size());
+        pap.num_verts = static_cast<uint16_t>(best_side->winding.size());
+        for (const auto &pt : best_side->winding.pts) {
+          clip_portal_verts.push_back({{static_cast<float>(pt.x), static_cast<float>(pt.y), static_cast<float>(pt.z)}});
+        }
+        pending_areaportals.push_back(pap);
+        emit_entity_kv_extra(*ent, "portalnumber", std::to_string(pap.portal_key));
+      }
+      continue;
+    }
+
+    // Compile func_occluder into LUMP_OCCLUSION (version 2)
+    if (ecls == "func_occluder") {
+      BspOccluderData od{};
+      od.flags = 0;  // 0 = active by default; StartActive=0 -> 1 (OCCLUDER_FLAGS_INACTIVE)
+      if (auto sa = ent->get_property("StartActive"); sa && std::atoi(sa->c_str()) == 0) {
+        od.flags = 1;
+      }
+      od.firstpoly = static_cast<int32_t>(occluder_polys.size());
+      od.area = 1;
+      BBox ob;
+      for (const auto *sblk : ent->find_children("solid")) {
+        BrushSolid solid;
+        if (!BrushSolid::from_vmf(*sblk, solid)) continue;
+        bool has_explicit_occ = false;
+        for (const auto &sd : solid.sides) {
+          std::string ml = sd.material;
+          std::transform(ml.begin(), ml.end(), ml.begin(), ::tolower);
+          if (ml.find("occluder") != std::string::npos) { has_explicit_occ = true; break; }
+        }
+        for (const auto &sd : solid.sides) {
+          if (sd.winding.size() < 3) continue;
+          std::string ml = sd.material;
+          std::transform(ml.begin(), ml.end(), ml.begin(), ::tolower);
+          if (has_explicit_occ && ml.find("occluder") == std::string::npos) continue;
+          BspOccluderPolyData op{};
+          op.firstvertexindex = static_cast<int32_t>(occluder_vert_indices.size());
+          op.vertexcount = static_cast<int32_t>(sd.winding.size());
+          op.planenum = static_cast<int32_t>(get_or_add_plane(sd.plane));
+          for (const auto &pt : sd.winding.pts) {
+            occluder_vert_indices.push_back(static_cast<int32_t>(get_or_add_vertex(pt.x, pt.y, pt.z)));
+            ob.expand(pt);
+          }
+          occluder_polys.push_back(op);
+        }
+      }
+      od.polycount = static_cast<int32_t>(occluder_polys.size()) - od.firstpoly;
+      if (od.polycount > 0 && ob.valid()) {
+        od.mins[0] = static_cast<float>(ob.mins.x);
+        od.mins[1] = static_cast<float>(ob.mins.y);
+        od.mins[2] = static_cast<float>(ob.mins.z);
+        od.maxs[0] = static_cast<float>(ob.maxs.x);
+        od.maxs[1] = static_cast<float>(ob.maxs.y);
+        od.maxs[2] = static_cast<float>(ob.maxs.z);
+        int32_t occ_id = static_cast<int32_t>(occluder_datas.size());
+        occluder_datas.push_back(od);
+        emit_entity_kv_extra(*ent, "occludernumber", std::to_string(occ_id));
+      }
+      continue;
+    }
+
     // Already merged into world geometry or compile-time-only Valve entities
-    if (ecls == "func_detail" || ecls == "func_viscluster" || ecls == "func_instance" ||
-        ecls == "func_areaportal" || ecls == "func_occluder" ||
+    if (ecls == "func_detail" || ecls == "func_instance" ||
         ecls == "info_lighting" || ecls == "func_detail_blocker") {
       continue;
     }
@@ -1346,7 +1822,44 @@ int main(int argc, char **argv) {
     };
 
     build_node(world_bounds, 0);
-    num_clusters = static_cast<int>(cells.size());
+
+    // Merge visleaf clusters inside any func_viscluster volumes (standard Source optimization)
+    if (!viscluster_boxes.empty() && cells.size() > 1) {
+      std::vector<int> parent_c(cells.size());
+      for (size_t i = 0; i < cells.size(); ++i) parent_c[i] = static_cast<int>(i);
+      std::function<int(int)> find_c = [&](int x) -> int {
+        return (parent_c[x] == x) ? x : (parent_c[x] = find_c(parent_c[x]));
+      };
+      for (const auto &vcb : viscluster_boxes) {
+        int first_in = -1;
+        for (size_t i = 0; i < cells.size(); ++i) {
+          Vec3 cen = (cells[i].box.mins + cells[i].box.maxs) * 0.5;
+          if (cen.x >= vcb.mins.x && cen.x <= vcb.maxs.x &&
+              cen.y >= vcb.mins.y && cen.y <= vcb.maxs.y &&
+              cen.z >= vcb.mins.z && cen.z <= vcb.maxs.z) {
+            if (first_in < 0) first_in = static_cast<int>(i);
+            else parent_c[find_c(static_cast<int>(i))] = find_c(first_in);
+          }
+        }
+      }
+      std::unordered_map<int, int> remap;
+      int next_cid = 0;
+      for (size_t i = 0; i < cells.size(); ++i) {
+        int r = find_c(static_cast<int>(i));
+        auto it = remap.find(r);
+        if (it == remap.end()) {
+          remap[r] = next_cid++;
+        }
+        cells[i].cluster_id = remap[r];
+        leafs[static_cast<size_t>(cells[i].leaf_index)].cluster = static_cast<int16_t>(cells[i].cluster_id);
+      }
+      num_clusters = next_cid;
+      if (verbose) {
+        std::cout << "func_viscluster merged " << cells.size() << " cells -> " << num_clusters << " clusters\n";
+      }
+    } else {
+      num_clusters = static_cast<int>(cells.size());
+    }
 
     // Emit wall-occluded PRT1 portals between adjacent visleaf clusters!
     auto point_blocked = [&](const Vec3 &pt) -> bool {
@@ -1362,6 +1875,7 @@ int main(int argc, char **argv) {
 
     for (size_t i = 0; i < cells.size(); ++i) {
       for (size_t j = i + 1; j < cells.size(); ++j) {
+        if (cells[i].cluster_id == cells[j].cluster_id) continue;
         const BBox &a = cells[i].box;
         const BBox &b = cells[j].box;
         for (int ax = 0; ax < 3; ++ax) {
@@ -1590,6 +2104,100 @@ int main(int argc, char **argv) {
               << overlays.size() << " overlay(s)\n";
   }
 
+  // Build real LUMP_LEAFWATERDATA (36) & exact Euclidean LUMP_LEAFMINDISTTOWATER (47)
+  std::vector<BspLeafWaterData> leaf_water_data;
+  for (auto &wv : water_volumes) {
+    int16_t found_id = -1;
+    for (size_t wi = 0; wi < leaf_water_data.size(); ++wi) {
+      if (std::abs(leaf_water_data[wi].surfaceZ - wv.surfaceZ) < 2.0f &&
+          leaf_water_data[wi].surfaceTexInfoID == wv.surfaceTexInfoID) {
+        leaf_water_data[wi].minZ = std::min(leaf_water_data[wi].minZ, wv.minZ);
+        found_id = static_cast<int16_t>(wi);
+        break;
+      }
+    }
+    if (found_id < 0) {
+      found_id = static_cast<int16_t>(leaf_water_data.size());
+      leaf_water_data.push_back({wv.surfaceZ, wv.minZ, wv.surfaceTexInfoID, 0});
+    }
+    wv.waterDataID = found_id;
+  }
+
+  std::vector<uint16_t> leaf_water_dist(leafs.size(), 65535);
+  if (!water_volumes.empty()) {
+    for (size_t li = 1; li < leafs.size(); ++li) {
+      auto &lf = leafs[li];
+      if (lf.cluster < 0) continue;
+      double best_d = 65535.0;
+      for (const auto &wv : water_volumes) {
+        // Compute shortest distance between leaf AABB and water volume AABB
+        double dx = std::max({0.0, wv.box.mins.x - lf.maxs[0], lf.mins[0] - wv.box.maxs.x});
+        double dy = std::max({0.0, wv.box.mins.y - lf.maxs[1], lf.mins[1] - wv.box.maxs.y});
+        double dz = std::max({0.0, wv.box.mins.z - lf.maxs[2], lf.mins[2] - wv.box.maxs.z});
+        double dist = std::sqrt(dx * dx + dy * dy + dz * dz);
+        if (dist < best_d) best_d = dist;
+        Vec3 lcen{0.5 * (lf.mins[0] + lf.maxs[0]), 0.5 * (lf.mins[1] + lf.maxs[1]),
+                  0.5 * (lf.mins[2] + lf.maxs[2])};
+        if (lcen.x >= wv.box.mins.x && lcen.x <= wv.box.maxs.x &&
+            lcen.y >= wv.box.mins.y && lcen.y <= wv.box.maxs.y &&
+            lcen.z >= wv.box.mins.z && lcen.z <= wv.box.maxs.z) {
+          lf.leafWaterDataID = wv.waterDataID;
+          lf.contents |= 0x20;  // CONTENTS_WATER
+          best_d = 0.0;
+        }
+      }
+      leaf_water_dist[li] = static_cast<uint16_t>(std::clamp(std::llround(best_d), 0LL, 65535LL));
+    }
+    std::cout << "Compiled " << leaf_water_data.size() << " water volume(s) into LUMP_LEAFWATERDATA\n";
+  }
+
+  // Build LUMP_AREAS (20), LUMP_AREAPORTALS (21), LUMP_CLIPPORTALVERTS (41)
+  std::vector<BspArea> areas(2);  // Area 0 sentinel + Area 1 world
+  std::vector<BspAreaPortal> areaportals(1);  // Portal 0 sentinel
+  if (!pending_areaportals.empty()) {
+    // Emit portal entries attached to Area 1 (safe across open or sealed portals; valid for CM_LoadAreas)
+    areas[1].firstareaportal = 1;
+    for (const auto &pap : pending_areaportals) {
+      BspAreaPortal ap{};
+      ap.m_PortalKey = static_cast<uint16_t>(pap.portal_key);
+      ap.otherarea = 1;
+      ap.m_FirstClipPortalVert = pap.first_vert;
+      ap.m_nClipPortalVerts = pap.num_verts;
+      ap.planenum = pap.planenum;
+      areaportals.push_back(ap);
+    }
+    areas[1].numareaportals = static_cast<int32_t>(areaportals.size() - 1);
+    std::cout << "Compiled " << pending_areaportals.size() << " func_areaportal(s) ("
+              << clip_portal_verts.size() << " clip portal verts)\n";
+  }
+
+  // Serialize LUMP_OCCLUSION (version 2: count + occluder_datas + poly_count + occluder_polys + vidx_count + vidx)
+  std::vector<uint8_t> occlusion_lump;
+  {
+    auto push_occ = [&](const void *ptr, size_t sz) {
+      const auto *p = reinterpret_cast<const uint8_t *>(ptr);
+      occlusion_lump.insert(occlusion_lump.end(), p, p + sz);
+    };
+    int32_t n_occ = static_cast<int32_t>(occluder_datas.size());
+    push_occ(&n_occ, sizeof(int32_t));
+    if (!occluder_datas.empty()) {
+      push_occ(occluder_datas.data(), occluder_datas.size() * sizeof(BspOccluderData));
+    }
+    int32_t n_poly = static_cast<int32_t>(occluder_polys.size());
+    push_occ(&n_poly, sizeof(int32_t));
+    if (!occluder_polys.empty()) {
+      push_occ(occluder_polys.data(), occluder_polys.size() * sizeof(BspOccluderPolyData));
+    }
+    int32_t n_vidx = static_cast<int32_t>(occluder_vert_indices.size());
+    push_occ(&n_vidx, sizeof(int32_t));
+    if (!occluder_vert_indices.empty()) {
+      push_occ(occluder_vert_indices.data(), occluder_vert_indices.size() * sizeof(int32_t));
+    }
+    if (n_occ > 0) {
+      std::cout << "Compiled " << n_occ << " func_occluder(s) (" << n_poly << " polys) into LUMP_OCCLUSION v2\n";
+    }
+  }
+
   BspFile bsp;
   std::string ent_str = ent_lump.str();
   ent_str.push_back('\0');
@@ -1606,11 +2214,7 @@ int main(int argc, char **argv) {
   bsp.set_lump_vec(LUMP_MODELS, models);
   bsp.set_lump_vec(LUMP_LEAFFACES, leaffaces);
   bsp.set_lump_vec(LUMP_LEAFBRUSHES, leafbrushes);
-  std::vector<BspArea> areas(2);  // Area 0 sentinel + Area 1 world
-  std::vector<BspAreaPortal> areaportals(1);
-  std::vector<int32_t> occlusion_zero(3, 0);  // LUMP_OCCLUSION v2 header: 0 occluders, 0 polys, 0 vert indices
   std::vector<uint16_t> faceids(faces.size(), 0);
-  std::vector<uint16_t> leaf_water_dist(leafs.size(), 65535);
   std::vector<BspLeafAmbientIndex> leaf_amb_idx(leafs.size());
   std::vector<BspLeafAmbientLighting> leaf_amb_lit;
   leaf_amb_lit.reserve(leafs.size());
@@ -1630,12 +2234,18 @@ int main(int argc, char **argv) {
   }
   uint32_t map_flags = 0;
 
-  bsp.set_lump_vec(LUMP_OCCLUSION, occlusion_zero);
+  bsp.lumps[LUMP_OCCLUSION] = std::move(occlusion_lump);
   bsp.set_lump_vec(LUMP_FACEIDS, faceids);
   bsp.set_lump_vec(LUMP_BRUSHES, bsp_brushes);
   bsp.set_lump_vec(LUMP_BRUSHSIDES, bsp_brushsides);
   bsp.set_lump_vec(LUMP_AREAS, areas);
   bsp.set_lump_vec(LUMP_AREAPORTALS, areaportals);
+  if (!leaf_water_data.empty()) {
+    bsp.set_lump_vec(LUMP_LEAFWATERDATA, leaf_water_data);
+  }
+  if (!clip_portal_verts.empty()) {
+    bsp.set_lump_vec(LUMP_CLIPPORTALVERTS, clip_portal_verts);
+  }
   // Build Valve VPhysics LUMP_PHYSCOLLIDE (lump 29) for world + dynamic brush submodels (*1..*N)
   std::vector<uint8_t> phys_lump;
   if (!world_phys_brushes.empty()) {
@@ -1681,14 +2291,10 @@ int main(int argc, char **argv) {
   std::memcpy(bsp.lumps[LUMP_MAP_FLAGS].data(), &map_flags, sizeof(uint32_t));
 
   // Preserve embedded custom materials/skybox/models from a donor BSP's LUMP_PAKFILE (lump 40) if provided
-  if (!pak_donor_bsp.empty() && std::filesystem::exists(pak_donor_bsp)) {
-    BspFile donor;
-    std::string derr;
-    if (donor.load(pak_donor_bsp, &derr) && !donor.lumps[LUMP_PAKFILE].empty()) {
-      bsp.lumps[LUMP_PAKFILE] = std::move(donor.lumps[LUMP_PAKFILE]);
-      std::cout << "Packed LUMP_PAKFILE (" << (bsp.lumps[LUMP_PAKFILE].size() / 1048576.0)
-                << " MB) from " << pak_donor_bsp << "\n";
-    }
+  if (!donor_pak_bytes.empty()) {
+    bsp.lumps[LUMP_PAKFILE] = std::move(donor_pak_bytes);
+    std::cout << "Packed LUMP_PAKFILE (" << (bsp.lumps[LUMP_PAKFILE].size() / 1048576.0)
+              << " MB) from " << pak_donor_bsp << "\n";
   }
 
   if (!bsp.save(bsp_p.string(), &err)) {
